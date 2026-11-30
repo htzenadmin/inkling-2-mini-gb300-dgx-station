@@ -4,14 +4,16 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This repository is a fork of Alexintosh/Frankengine
 (https://github.com/Alexintosh/Frankengine, base commit e902fef, Apache-2.0),
-release 3011-26. It adds native support for the NVIDIA DGX Station GB300
+release 3011-26-r2. It adds native support for the NVIDIA DGX Station GB300
 (sm_103a):
 - sm_103a build target, runtime guards and fail-closed checks, sized for the
   GB300's 152 SMs and 228 KiB of shared memory per SM
 - tcgen05 (5th-generation Tensor Core) NVFP4 / MXFP8 MoE GEMM kernels (wgemm)
-- tcgen05 NVFP4 draft (DFlash2) LM head
-- tcgen05 FP8 flash attention for long full-attention prefill (sliding
-  layers optional)
+- tcgen05 NVFP4 LM heads for the DFlash2 draft and the target model
+- tcgen05 FP8 flash attention for long full-attention prefill, with
+  single-pass 128-key tiles for distant keys (sliding layers optional)
+- dual-format dense projections (BF16 attention projection weights kept
+  next to the FP8 copies)
 - opt-in MXFP8 (VEC32_UE8M0) cuBLASLt dense projections
 - CUDA Graph T-bucketing for the batch path and --prefill-chunk up to 16384
 - GB300 default tuning and a GPU unit test suite for the paths above
