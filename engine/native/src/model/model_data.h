@@ -11,6 +11,7 @@
 #include "core/tensor.h"
 #include "ingine/generator.h"
 #include "model/tp_layout.h"
+#include "kernels/batch/draft.h"
 #include "kernels/common/pico12.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/head/cert_head.h"
@@ -200,6 +201,12 @@ struct Experts {
   Tensor w13_factor, w2_factor;
 };
 
+struct MxProjectionRange {
+  kernels::bdraft::Mx weights;
+  const __nv_bfloat16* tail = nullptr;
+  int offset = 0, rows = 0, packed_rows = 0, input = 0;
+};
+
 // weights.Layer plus the per-layer derived tensors of fast.FastDecoder (_concat_projections,
 // _stack_layer_params, _fp8_dense). Absent fields have data == nullptr.
 struct Layer {
@@ -216,6 +223,8 @@ struct Layer {
   Dense wproj;
   Dense wq, wgate, wr, wsink, wk, wv, wk_dyn, wv_dyn;
   Dense wo;  // [H, 3072]
+  std::array<MxProjectionRange, 5> wproj_mx{};
+  kernels::bdraft::Mx wo_mx;
 
   Tensor q_scale;   // fp32 [24, 128]
   Tensor r_scale;   // fp32 [24, 16]
@@ -262,6 +271,7 @@ struct Weights {
   std::array<ExpertFormat, LAYERS> expert_formats{};
   bool dense_fp8 = false;     // wproj (+ views) and wo use FP8 rows
   bool dense_pico12 = false;  // wproj and wo use PICO12
+  bool dense_mxfp8 = false;
 
   std::vector<DeviceBuffer> storage;  // device allocations behind the views
 };

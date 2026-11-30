@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 #include "kernels/dense/dense.h"
+#include "kernels/prefill/prefill.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -44,8 +45,9 @@ TpLayout runtime_layout(const RuntimeOptions& options) {
         std::find(widths.begin(), widths.end(), options.spec_verify_width) == widths.end())
       throw std::invalid_argument("fixed verify width must belong to the selected speculation width grid");
   }
-  if (options.tp.size == 2 && (options.prefill_chunk < 1 || options.prefill_chunk > 8192))
-    throw std::invalid_argument("TP=2 prefill chunk must be in 1..8192");
+  constexpr int max_chunk = kernels::prefill::kMaxPrefillChunk;
+  if (options.tp.size == 2 && (options.prefill_chunk < 1 || options.prefill_chunk > max_chunk))
+    throw std::invalid_argument("TP=2 prefill chunk must be in 1.." + std::to_string(max_chunk));
   return TpLayout(options.tp.size, options.tp.rank);
 }
 

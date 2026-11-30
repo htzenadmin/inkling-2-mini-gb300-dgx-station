@@ -510,6 +510,11 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
 }  // namespace
 
 int main() {
+#ifdef INGINE_WGEMM_SM10X
+  // This suite compares the two original FP8 bias/tiling paths bit for bit.
+  // The tcgen05 comparison uses its own numerical oracle in CTest.
+  ScopedEnv tcgen05("INGINE_SM103_TCGEN05_ATTN", "0");
+#endif
   // Parse through the public dispatcher before CUDA initialization, including on CPU-only build hosts.
   constexpr struct { const char* mode; bool valid; } cases[] = {
       {nullptr, true}, {"", true}, {"auto", true}, {"0", true}, {"1", true}, {"2", false}, {"01", false}, {"yes", false}};

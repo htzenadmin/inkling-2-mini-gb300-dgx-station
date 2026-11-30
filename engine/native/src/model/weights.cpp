@@ -11,15 +11,18 @@
 #include "core/device.h"
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
+#include "kernels/prefill/prefill.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ingine::model {
 namespace {
@@ -171,6 +174,27 @@ std::array<ExpertFormat, LAYERS> expert_formats(const fs::path& model_dir) {
 }
 
 // FP8 rows + scales of a BF16 matrix (dense fp8_rows), into new storage.
+bool mxfp8_dense_requested(bool dense_pico12) {
+#ifdef INGINE_WGEMM_SM10X
+  if (dense_pico12 || !kernels::prefill::device_supports_tcgen05_wgemm()) return false;
+  const char* env = std::getenv("INGINE_SM103_MXFP8_DENSE");
+  const std::string_view mode = env ? env : "";
+  if (mode.empty() || mode == "0") return false;
+  if (mode == "1" || mode == "auto") return true;
+  throw std::invalid_argument("INGINE_SM103_MXFP8_DENSE must be auto, 0 or 1");
+#else
+  (void)dense_pico12;
+  return false;
+#endif
+}
+
+kernels::bdraft::Mx pack_mx(Loader& ld, const __nv_bfloat16* src, int rows, int cols) {
+  kernels::bdraft::Mx result{static_cast<uint8_t*>(ld.alloc(std::size_t(rows) * cols)),
+                             static_cast<uint8_t*>(ld.alloc(kernels::bdraft::mx_sf_bytes(rows, cols)))};
+  kernels::bdraft::mx_quantize(src, rows, cols, result, ld.stream());
+  return result;
+}
+
 Dense to_fp8(Loader& ld, const Tensor& bf16, int rows, int cols) {
   void* q = ld.alloc(std::size_t(rows) * cols);
   float* s = static_cast<float*>(ld.alloc(std::size_t(rows) * 4));
@@ -211,7 +235,8 @@ void copy_columns(Loader& ld, void* dst, int dst_cols, const void* src, int src_
                               rows, cudaMemcpyDeviceToDevice, ld.stream()));
 }
 
-Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const TpLayout& tp, bool dense_pico12) {
+Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const TpLayout& tp, bool dense_pico12,
+                      bool dense_mxfp8 = false) {
   const SafetensorsModel& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   Layer layer;
@@ -427,7 +452,7 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
     copy_w2(ex.w2_scale, w2_scale_tmp, scale_block);
   }
 
-  DeviceBuffer wo_codes_tmp;
+  DeviceBuffer wo_codes_tmp, wo_mx_input;
   if (!dense_pico12) {
     layer.wproj = dense_fp8 ? to_fp8(ld, wproj_bf16, R, H) : Dense{wproj_bf16, {}};
     if (dense_fp8 && sharded) {
@@ -446,6 +471,40 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
       copy_columns(ld, local, tp.q_dim_local, layer.wo.w.data, HEADS * HEAD_DIM, tp.tp_rank * tp.q_dim_local,
                    tp.q_dim_local, H, element_size);
       layer.wo.w = rm(local, layer.wo.w.dtype, {H, tp.q_dim_local});
+    }
+    if (dense_mxfp8) {
+      const int cuts[] = {0, tp.weight_offset(SEG_K), tp.weight_offset(SEG_V),
+                          tp.weight_offset(SEG_K_DYN), tp.weight_offset(SEG_V_DYN), R};
+      const int inputs[] = {0, 1, 2, 1, 2};
+      const int ranges = layer.full ? 5 : 3;
+      const auto* wp = ptr<const __nv_bfloat16>(wproj_bf16);
+      for (int i = 0; i < ranges; ++i) {
+        auto& part = layer.wproj_mx[i];
+        part.offset = cuts[i];
+        part.rows = cuts[i + 1] - cuts[i];
+        part.input = inputs[i];
+        part.packed_rows = part.rows / 128 * 128;
+        const auto* start = wp + std::size_t(part.offset) * H;
+        if (part.packed_rows) part.weights = pack_mx(ld, start, part.packed_rows, H);
+        const int tail = part.rows - part.packed_rows;
+        if (tail) {
+          part.tail = start + std::size_t(part.packed_rows) * H;
+          if (dense_fp8) {
+            const auto bytes = std::size_t(tail) * H * sizeof(*part.tail);
+            void* dst = ld.alloc(bytes);
+            CUDA_CHECK(cudaMemcpyAsync(dst, part.tail, bytes, cudaMemcpyDeviceToDevice, ld.stream()));
+            part.tail = static_cast<const __nv_bfloat16*>(dst);
+          }
+        }
+      }
+      const auto* wo = dense_fp8 ? ptr<const __nv_bfloat16>(wo_bf16) : ptr<const __nv_bfloat16>(layer.wo.w);
+      if (dense_fp8 && sharded) {
+        wo_mx_input = DeviceBuffer(std::size_t(H) * tp.q_dim_local * sizeof(*wo));
+        copy_columns(ld, wo_mx_input.p, tp.q_dim_local, wo, HEADS * HEAD_DIM,
+                     tp.tp_rank * tp.q_dim_local, tp.q_dim_local, H, sizeof(*wo));
+        wo = static_cast<const __nv_bfloat16*>(wo_mx_input.p);
+      }
+      layer.wo_mx = pack_mx(ld, wo, H, tp.q_dim_local);
     }
     Dense* views[NUM_SEGS] = {&layer.wq, &layer.wgate, &layer.wr, &layer.wsink,
                               &layer.wk, &layer.wv,    &layer.wk_dyn, &layer.wv_dyn};
@@ -547,12 +606,13 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   Weights w;
   w.dense_fp8 = dense_fp8;
   w.dense_pico12 = dense_pico12;
+  w.dense_mxfp8 = mxfp8_dense_requested(dense_pico12);
   w.expert_formats = expert_formats(model_dir);
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
   for (int l = 0; l < LAYERS; ++l)
-    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, tp, dense_pico12));
+    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, tp, dense_pico12, w.dense_mxfp8));
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]

@@ -102,7 +102,11 @@ int main(int argc, char** argv) {
   ap.exclusive({"--engine", "--fake"}, true);
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
+#ifdef INGINE_WGEMM_SM10X
+  ap.option("--prefill-chunk", "", "tokens per solo prefill chunk (1..16384; default 3072)", &prefill_chunk);
+#else
   ap.option("--prefill-chunk", "", "tokens per solo prefill chunk (1..8192; default 3072)", &prefill_chunk);
+#endif
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
   ap.flag("--dense-pico12", "Bit-exact PICO12 dense projections and head", &dense_pico12);

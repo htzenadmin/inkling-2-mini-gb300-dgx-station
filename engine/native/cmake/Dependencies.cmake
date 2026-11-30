@@ -22,6 +22,10 @@ function(ingine_cuda_target target)
   set_target_properties(${target} PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+  if(INGINE_CUDA_ARCH MATCHES "^(100a|103a)$")
+    target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_${INGINE_CUDA_ARCH},code=[compute_${INGINE_CUDA_ARCH},sm_${INGINE_CUDA_ARCH}]>")
+  endif()
   target_compile_options(${target} PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --expt-relaxed-constexpr>)
 endfunction()

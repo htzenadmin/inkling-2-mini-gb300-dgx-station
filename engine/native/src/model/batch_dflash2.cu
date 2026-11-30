@@ -969,6 +969,7 @@ struct BatchDFlash2::Impl {
 
   kernels::draft::Bf16Gemm gemm;
   std::unique_ptr<kbd::MxGemm> mx_gemm;
+  std::unique_ptr<pk::Fp8LtGemm> fp8_lt;
 
   // Target embeddings and head
   const Bf* embed = nullptr;
@@ -1035,7 +1036,7 @@ struct BatchDFlash2::Impl {
   void run_fp8(const Bf* input, int rows, RowFp8 weights, int columns, Bf* out) {
     pk::quantize_fp8_rows(input, H, rows, H, activation.codes, activation.scales, s);
     pk::fp8_dense_gemm(activation.codes, activation.scales, H, weights.codes, weights.scales, H, out,
-                       columns, false, rows, columns, H, s);
+                       columns, false, rows, columns, H, s, 48, fp8_lt.get());
   }
 
   void run_conv_projection(int rows, const ConvProjection& w) {
@@ -1107,6 +1108,7 @@ struct BatchDFlash2::Impl {
                                                   std::getenv("INGINE_BATCH_DFLASH2_SHORTLIST"));
     }
     if (precision == Precision::MXFP8) mx_gemm = std::make_unique<kbd::MxGemm>();
+    if (fp8_conv || fused_commit) fp8_lt = pk::Fp8LtGemm::create(s);
 
     SafetensorsModel model(checkpoint);
     auto upload_tmp = [&](const std::string& name, std::vector<std::int64_t> shape, DeviceBuffer& buf) {
@@ -1685,6 +1687,7 @@ int BatchDFlash2::slots() const { return impl_->slots; }
 int BatchDFlash2::max_seqs() const { return impl_->max_seqs; }
 std::size_t BatchDFlash2::device_bytes() const {
   return impl_->bytes + impl_->draft_head.device_bytes() +
+         (impl_->fp8_lt ? pk::Fp8LtGemm::kWorkspaceBytes : 0) +
          (impl_->mx_gemm ? kbd::MxGemm::WORKSPACE_BYTES : 0) + (std::size_t(32) << 20);
 }
 

@@ -310,7 +310,8 @@ bool check_nvfp4_quant(pk::MoeExperts ex, int T, const std::vector<uint16_t>& x)
     for (const char* discard : {"0", "1", "auto"}) {
       // Use the 16-byte-aligned slice to also cover automatic suppression of unaligned discards.
       const bool sliced = std::strcmp(discard, "auto") == 0;
-      ScopedEnv fused("INGINE_PREFILL_FUSED_NVFP4_QUANT", sliced ? "auto" : "1");
+      const bool test_auto = sliced && !pk::device_supports_tcgen05_wgemm();
+      ScopedEnv fused("INGINE_PREFILL_FUSED_NVFP4_QUANT", test_auto ? "auto" : "1");
       ScopedEnv discard_env("INGINE_PREFILL_MOE_DISCARD_L2", discard);
       INGINE_TEST_CUDA(cudaMemset(codes.get(), 0xa5, codes.count));
       INGINE_TEST_CUDA(cudaMemset(scales.get(), 0xa5, scales.count));
@@ -564,12 +565,14 @@ bool run(Rng& rng, int fmt, int T) {
       INGINE_TEST_CUDA(cudaMemset(scales.get(), 0xa5, scales.count));
       input = pk::moe_gate_up_for_down(ex, xbf, T, wk, abf, nullptr);
       const char* fuse = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
-      const char* mma = std::getenv("INGINE_PREFILL_MMA");
-      const bool native_mx = !mma || (std::strcmp(mma, "bf16") != 0 && std::strcmp(mma, "nvfp4") != 0);
+      const auto backend = pk::resolve_prefill_mma(wk.force_native);
+      const bool native_mx = backend == pk::PrefillMmaMode::Native || backend == pk::PrefillMmaMode::Mxfp8Only;
       const char* nv_fuse = std::getenv("INGINE_PREFILL_FUSED_NVFP4_QUANT");
-      const bool native_nv = !mma || (std::strcmp(mma, "bf16") != 0 && std::strcmp(mma, "mxfp8") != 0);
+      const bool native_nv = backend == pk::PrefillMmaMode::Native || backend == pk::PrefillMmaMode::Nvfp4Only;
+      const bool fused_nv = !nv_fuse || !*nv_fuse || std::strcmp(nv_fuse, "auto") == 0
+          ? !pk::device_supports_tcgen05_wgemm() : std::strcmp(nv_fuse, "1") == 0;
       const bool expect_packed = (!fuse || !*fuse || std::strtol(fuse, nullptr, 10) != 0) &&
-          (fmt == 1 ? native_mx : native_nv && (!nv_fuse || std::strcmp(nv_fuse, "0") != 0));
+          (fmt == 1 ? native_mx : native_nv && fused_nv);
       ok &= (input == nullptr) == expect_packed;
       if (!input && fmt == 1) {
         const auto got_codes = codes.download();
@@ -822,6 +825,11 @@ int main(int argc, char** argv) {
   INGINE_CHECK(rejects_null_activation());
   std::puts("PASS scratchless down rejects null activations");
   if (skip_without_gpu()) return kSkip;
+  // The swizzle checks compare exact results across tile widths. Keep the K
+  // instruction shape fixed; test_wgemm_sm103_k96 separately covers Ultra.
+#ifdef INGINE_WGEMM_SM10X
+  ScopedEnv k64("INGINE_SM103_K96", "0");
+#endif
   Rng rng(77);
   bool ok = check_route(1) && check_route(8191);
   std::printf("%s T=1 and multi-CTA routing\n", ok ? "PASS" : "FAIL");

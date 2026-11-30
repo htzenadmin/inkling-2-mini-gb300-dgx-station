@@ -1,7 +1,9 @@
 // Compare a real prompt admission to the existing all-row verifier, including the data consumed
 // by the next draft. Keep D2D snapshots so checking the compact path adds no per-slice host waits.
 #include "common/test_util.h"
+#include "kernels/prefill/prefill.h"
 #include "model/batch.h"
+#include "model/batch_profile.h"
 #include "model/batch_engine.h"
 #include "model/batch_drafter.h"
 #include "model/batch_dflash2.h"
@@ -110,10 +112,52 @@ Result admit(const Weights& w, const Ablation& abl, BatchDFlash2* draft, BatchDr
   }
   return result;
 }
+
+Result verify_bucket(const Weights& w, const Ablation& abl, int bucket, cudaStream_t stream) {
+  INGINE_CHECK(setenv("INGINE_BATCH_GRAPH_BUCKET", bucket ? "32" : "0", 1) == 0);
+  constexpr int n = 16, ctx = 24, width = NUM_TAPS * HIDDEN;
+  auto state = make_batch_state(n, ctx, true);
+  BatchProfile profile;
+  BatchDecoder decoder(w, abl, state, n, stream, 8, nullptr, nullptr, &profile);
+  std::vector<int> slots(n);
+  std::iota(slots.begin(), slots.end(), 0);
+  std::vector<int64_t> pos(n, 0);
+  std::vector<float> temperature(n, 0.f);
+  std::vector<int> kept(n, 1);
+  Result result;
+  for (int step = 0; step < 4; ++step) {
+    std::vector<int> lengths(n, 2), tokens;
+    for (int i = 0; i <= step; ++i) lengths[i] = 3;
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < lengths[i]; ++j) tokens.push_back(319 + 11 * i + 17 * step + j);
+    const auto ids = decoder.step(n, lengths.data(), tokens.data(), slots.data(), pos.data(),
+                                  temperature.data(), 314159 + step);
+    result.first.insert(result.first.end(), ids.begin(), ids.end());
+    const auto start = result.taps.size();
+    result.taps.resize(start + tokens.size() * width);
+    INGINE_TEST_CUDA(cudaMemcpy(result.taps.data() + start, decoder.taps(),
+                                tokens.size() * width * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i) {
+      kept[i] = (i + step) % 4 == 0 ? 2 : 1;
+      pos[i] += kept[i];
+    }
+    decoder.accept(kept.data());
+  }
+  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  const int hits = profile.phases[profile.phase].graph_hits["decoder"];
+  INGINE_CHECK(hits == (bucket ? 2 : 0));
+  for (const auto& buffer : state.storage) {
+    auto& bytes = result.caches.emplace_back(buffer.bytes);
+    buffer.copy_to_host(bytes.data(), buffer.bytes);
+  }
+  return result;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (skip_without_gpu()) return kSkip;
+  const bool bucket = argc == 2 && std::string_view(argv[1]) == "--bucket";
+  if (bucket && !kernels::prefill::device_supports_tcgen05_wgemm()) return kSkip;
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path dir = env && *env ? env : INGINE_MODEL_DIR;
   const char* df = std::getenv("INKLING_DFLASH2_DIR");
@@ -127,6 +171,24 @@ int main(int argc, char** argv) {
   }
   cudaStream_t stream;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  if (bucket) {
+    INGINE_CHECK(setenv("INGINE_BATCH_GRAPH", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_GRAPH_WARMUP", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_GRAPH_MAX_SEQS", "128", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_TC_MOE", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_TC_MOE_MIN_T", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_FUSED_COMBINE", "0", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_SM103_MXFP8_DENSE", "0", 1) == 0);
+    {
+      const auto w = load_weights(dir, false, stream, true);
+      const auto abl = load_ablation({});
+      const auto exact = verify_bucket(w, abl, 0, stream);
+      const auto rounded = verify_bucket(w, abl, 32, stream);
+      INGINE_CHECK(exact.first == rounded.first && exact.taps == rounded.taps && exact.caches == rounded.caches);
+    }
+    INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+    return 0;
+  }
   {
     const auto w = load_weights(dir, !with_dspark, stream, !with_dspark);
     const auto abl = load_ablation({});
@@ -140,7 +202,7 @@ int main(int argc, char** argv) {
       // Run T <= 13 cases on default batch/moe.cu and the 6-lane 256-tok page-rollover case
       // on deterministic native TC MoE (fixed K-reduction tree per row).
       if (use_tc_moe) setenv("INGINE_BATCH_TC_MOE", "1", 1);
-      else unsetenv("INGINE_BATCH_TC_MOE");
+      else setenv("INGINE_BATCH_TC_MOE", "0", 1);
       for (float temp : {0.f, 0.83f}) {
         auto full = admit(w, abl, draft.get(), dspark.get(), lengths, temp, false, stream);
         auto compact = admit(w, abl, draft.get(), dspark.get(), lengths, temp, true, stream);
@@ -153,10 +215,17 @@ int main(int argc, char** argv) {
     const char* saved_tc = std::getenv("INGINE_BATCH_TC_MOE");
     const std::string saved_tc_val = saved_tc ? saved_tc : "";
     const bool had_tc = saved_tc != nullptr;
+    if (kernels::prefill::device_supports_tcgen05_wgemm()) {
+      // This exact admission test uses only up to 48 rows and needs the
+      // deterministic down products instead of atomic fused combine.
+      INGINE_CHECK(setenv("INGINE_BATCH_TC_MOE_MIN_T", "1", 1) == 0);
+      INGINE_CHECK(setenv("INGINE_BATCH_FUSED_COMBINE", "0", 1) == 0);
+    }
     try {
       check_case({1, 9}, false);
       check_case({1, 3, 7, 2}, false);
-      check_case({1, 7, 18, 33, 35, 256}, true);
+      if (kernels::prefill::native_wgemm_available()) check_case({1, 7, 18, 33, 35, 256}, true);
+      else check_case({1, 1, 1, 1, 1, 256}, false);
     } catch (...) {
       if (had_tc) setenv("INGINE_BATCH_TC_MOE", saved_tc_val.c_str(), 1);
       else unsetenv("INGINE_BATCH_TC_MOE");

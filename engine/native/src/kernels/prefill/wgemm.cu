@@ -10,9 +10,13 @@
 //      Supports TM=32xTN=128, TM=128xTN=128 and TM=256xTN=64 (2x4 warps).
 //    - MXFP8 (FMT=1): mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
 //      Checkpoint e4m3 codes (WK=128) and ue8m0 scales stream straight into MMA with zero weight dequantization.
+//    - Datacenter Blackwell uses tcgen05 with two or three asynchronous stages (wgemm_sm103.cuh).
 // 2. BF16 dequant-on-the-fly fallback (INGINE_PREFILL_MMA=bf16 or when scratch is null).
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
+#ifdef INGINE_WGEMM_SM10X
+#include "kernels/prefill/tcgen05.cuh"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -31,6 +35,11 @@ namespace {
 
 enum class Mode { Up, Down, DownPartial, DownCombine, DownPartialCombine };
 constexpr int FMT_NVFP4 = 0, FMT_MXFP8 = 1;
+#ifdef INGINE_WGEMM_SM10X
+constexpr bool kDefaultFusedNvfp4 = false;
+#else
+constexpr bool kDefaultFusedNvfp4 = true;
+#endif
 
 constexpr int TN_DEFAULT = 128, BK = 64;
 constexpr int AS_BF16 = 3;
@@ -38,20 +47,6 @@ constexpr int NT = 256;
 constexpr int KCH = BK / 8;
 
 __constant__ float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-
-enum class MmaBackend { Native, Bf16, Nvfp4Only, Mxfp8Only };
-
-MmaBackend select_backend() {
-  static const MmaBackend b = [] {
-    const char* e = std::getenv("INGINE_PREFILL_MMA");
-    if (!e || !*e) return MmaBackend::Native;
-    if (std::strcmp(e, "bf16") == 0) return MmaBackend::Bf16;
-    if (std::strcmp(e, "nvfp4") == 0) return MmaBackend::Nvfp4Only;
-    if (std::strcmp(e, "mxfp8") == 0) return MmaBackend::Mxfp8Only;
-    return MmaBackend::Native;
-  }();
-  return b;
-}
 
 struct GemmArgs {
   const uint8_t* codes = nullptr;
@@ -135,7 +130,7 @@ __device__ __forceinline__ float softcap(float x, float cap) { return fast_tanh(
 // =================================================================================================
 // Native Blackwell pre-quantize + block-scaled MMA kernels (sm_120a / sm_121a)
 // =================================================================================================
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 
 __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
   uint32_t r;
@@ -152,6 +147,9 @@ __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
   return r;
 }
 
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 __device__ __forceinline__ int swz_w128(int r, int c16) { return (r << 7) + ((c16 ^ (r & 7)) << 4); }
 __device__ __forceinline__ int swz_a32(int r, int c16) { return (r << 5) + ((c16 ^ ((r >> 2) & 1)) << 4); }
 __device__ __forceinline__ int swz_a64(int r, int c16) { return (r << 6) + ((c16 ^ ((r >> 1) & 3)) << 4); }
@@ -181,6 +179,9 @@ __device__ __forceinline__ void nvfp4_mma_step(float (&acc)[M_TILES][2 * N_TILES
   }
 }
 
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ void unpack_bf16(uint4 v, float (&f)[8]) {
   f[0] = bf_lo(v.x); f[1] = bf_hi(v.x); f[2] = bf_lo(v.y); f[3] = bf_hi(v.y);
   f[4] = bf_lo(v.z); f[5] = bf_hi(v.z); f[6] = bf_lo(v.w); f[7] = bf_hi(v.w);
@@ -215,9 +216,9 @@ __device__ __forceinline__ void encode_nvfp4_block(float (&f0)[8], float (&f1)[8
 }
 
 // The last N tile owns these complete BF16 rows. Each warp stages a row before discarding its cache lines.
-template <int I>
+template <int I, int Threads = NT>
 __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* smem, int pb, int n) {
-  constexpr int warps = NT / 32;
+  constexpr int warps = Threads / 32;
   constexpr int lines = I * sizeof(uint16_t) / 128;
   static_assert((I * sizeof(uint16_t)) % 128 == 0 && lines <= 32);
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -254,13 +255,13 @@ __device__ __forceinline__ void quantize_nvfp4_tile(const GemmArgs& g, uint8_t* 
   }
 }
 
-#endif  // __CUDA_ARCH__ >= 1200
+#endif  // __CUDA_ARCH__ >= 1000
 
 // Single-pass per-row BF16 -> NVFP4 quantization (exact per-row outer scale = row_amax / (448 * 6)).
 template <int K>
-__global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
-                                           uint8_t* __restrict__ scales, float* __restrict__ factors) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ void quantize_nvfp4_row(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
+                                           uint8_t* __restrict__ scales, float* __restrict__ factors, int lda) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   constexpr int NB = K / 16;
   constexpr int WARPS = (NB + 31) / 32;
   __shared__ float wmax[WARPS];
@@ -268,7 +269,7 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
   float f0[8], f1[8];
   float bmax = 0.f;
   if (tid < NB) {
-    const uint16_t* p = src + size_t(row) * K + tid * 16;
+    const uint16_t* p = src + size_t(row) * lda + tid * 16;
     const uint4 v0 = *reinterpret_cast<const uint4*>(p);
     const uint4 v1 = *reinterpret_cast<const uint4*>(p + 8);
     bmax = nvfp4_block_values(v0, v1, f0, f1);
@@ -292,9 +293,22 @@ __global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uin
 }
 
 template <int K>
+__global__ void quantize_nvfp4_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
+                                           uint8_t* __restrict__ scales, float* __restrict__ factors) {
+  quantize_nvfp4_row<K>(src, codes, scales, factors, K);
+}
+
+#ifdef INGINE_WGEMM_SM10X
+__global__ void quantize_nvfp4_head_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
+                                                uint8_t* __restrict__ scales, float* __restrict__ factors, int lda) {
+  quantize_nvfp4_row<kHidden>(src, codes, scales, factors, lda);
+}
+#endif
+
+template <int K>
 __global__ void quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ codes,
                                            uint8_t* __restrict__ scales) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   constexpr int NB = K / 32;
   constexpr int SC_STRIDE = (NB + 3) / 4 * 4;
   const int row = blockIdx.x, tid = threadIdx.x;
@@ -1032,6 +1046,93 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
   }
 }
 
+void require_native_wgemm() {
+  if (!native_wgemm_available())
+    throw std::runtime_error("prefill: native wgemm and activation quantization require a supported GPU and build");
+}
+
+#ifdef INGINE_WGEMM_SM10X
+#include "wgemm_sm103.cuh"
+
+template <int FMT, Mode MODE, int K, int I, bool Ultra, int Stages>
+void launch_tcgen05_kernel(const GemmArgs& g, int tm, int row_tiles, cudaStream_t stream) {
+  using Stage = tcgen05::Stage<FMT == FMT_NVFP4, Ultra, Stages>;
+  constexpr int ne = MODE == Mode::Up ? 2 * I : kHidden;
+  const auto kernel = wgemm_sm103_kernel<FMT, MODE, K, I, Ultra, Stages>;
+  constexpr int max_smem = Stages * Stage::bytes(128);
+  const int smem = Stages * Stage::bytes(tcgen05::token_tile(tm));
+  if (smem > 48 * 1024) {
+    int device = 0;
+    auto err = cudaGetDevice(&device);
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    static thread_local int configured_device = -1;
+    if (device != configured_device) {
+      err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem);
+      if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+      configured_device = device;
+    }
+  }
+  cudaLaunchAttribute pdl{};
+  pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  pdl.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3((ne / tcgen05::kWeightRows) * row_tiles, (tm + 127) / 128);
+  cfg.blockDim = dim3(tcgen05::kThreads);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cfg.attrs = &pdl;
+  cfg.numAttrs = 1;
+  const auto err = cudaLaunchKernelEx(&cfg, kernel, g);
+  if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+}
+
+int configured_tcgen05_stages() {
+  static const int stages = [] {
+    const char* env = std::getenv("INGINE_SM103_STAGES");
+    const std::string_view value = env ? env : "";
+    if (value.empty() || value == "auto") return 0;
+    if (value == "2") return 2;
+    if (value == "3") return 3;
+    throw std::invalid_argument("INGINE_SM103_STAGES must be auto, 2 or 3");
+  }();
+  return stages;
+}
+
+#ifdef INGINE_WGEMM_SM103
+bool use_tcgen05_ultra(int n) {
+  enum class Policy { Auto, Enabled, Disabled };
+  static const auto policy = [] {
+    const char* env = std::getenv("INGINE_SM103_K96");
+    const std::string_view value = env ? env : "";
+    if (value.empty() || value == "auto") return Policy::Auto;
+    if (value == "1") return Policy::Enabled;
+    if (value == "0") return Policy::Disabled;
+    throw std::invalid_argument("INGINE_SM103_K96 must be auto, 0 or 1");
+  }();
+  return policy == Policy::Enabled || (policy == Policy::Auto && n == 128);
+}
+#endif
+
+template <int FMT, Mode MODE, int K, int I>
+void launch_tcgen05(const GemmArgs& g, int tm, int row_tiles, cudaStream_t stream) {
+  require_native_wgemm();
+  const int n = tcgen05::token_tile(tm);
+  const int stages = configured_tcgen05_stages();
+#ifdef INGINE_WGEMM_SM103
+  if constexpr (FMT == FMT_NVFP4 && K % 192 == 0) {
+    if (use_tcgen05_ultra(n)) {
+      if (stages == 2) launch_tcgen05_kernel<FMT, MODE, K, I, true, 2>(g, tm, row_tiles, stream);
+      else launch_tcgen05_kernel<FMT, MODE, K, I, true, 3>(g, tm, row_tiles, stream);
+      return;
+    }
+  }
+#endif
+  if (stages == 2 || (stages == 0 && n <= 64))
+    launch_tcgen05_kernel<FMT, MODE, K, I, false, 2>(g, tm, row_tiles, stream);
+  else
+    launch_tcgen05_kernel<FMT, MODE, K, I, false, 3>(g, tm, row_tiles, stream);
+}
+#else
 template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
 void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
@@ -1063,12 +1164,18 @@ void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   }
 }
 
+#endif
+
 template <int FMT, Mode MODE, int K, int I>
 void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native, cudaStream_t stream) {
   if (use_native) {
+#ifdef INGINE_WGEMM_SM10X
+    launch_tcgen05<FMT, MODE, K, I>(g, tm, row_tiles, stream);
+#else
     if (tm == 32) launch_native<FMT, MODE, K, 32, 128, I>(g, row_tiles, stream);
     else if (tm == 256) launch_native<FMT, MODE, K, 256, 64, I>(g, row_tiles, stream);
     else launch_native<FMT, MODE, K, 128, 128, I>(g, row_tiles, stream);
+#endif
     return;
   }
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
@@ -1089,13 +1196,13 @@ void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native,
 }
 
 bool native_mx(const MoeWork& w) {
-  const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
-  return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
+  const auto backend = resolve_prefill_mma(w.force_native);
+  return w.a_codes && w.a_scales && (backend == PrefillMmaMode::Native || backend == PrefillMmaMode::Mxfp8Only);
 }
 
 bool native_nvfp4(const MoeWork& w) {
-  const MmaBackend backend = w.force_native ? MmaBackend::Native : select_backend();
-  return w.a_codes && w.a_scales && w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+  const auto backend = resolve_prefill_mma(w.force_native);
+  return w.a_codes && w.a_scales && w.a_factors && (backend == PrefillMmaMode::Native || backend == PrefillMmaMode::Nvfp4Only);
 }
 
 bool configured_switch(const char* name, bool automatic) {
@@ -1163,7 +1270,11 @@ void launch_rows(GemmArgs g, int a_rows, int T, cudaStream_t stream) {
   }
   const int tr = moe_tile_rows(T, g.w.tile_rows);
   if constexpr (MODE == Mode::DownCombine || MODE == Mode::DownPartialCombine) {
+#ifdef INGINE_WGEMM_SM10X
+    g.combine_gn = combine_group_size(T, TN_DEFAULT);
+#else
     g.combine_gn = combine_group_size(T, use_native && tr == 256 ? 64 : TN_DEFAULT);
+#endif
     const auto err = cudaMemsetAsync(g.acc, 0, size_t(T) * kHidden * sizeof(float), stream);
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
   } else if (use_native) {
@@ -1204,8 +1315,34 @@ void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t 
 
 }  // namespace
 
+bool native_wgemm_available() {
+#ifdef INGINE_WGEMM_SM10X
+  return device_supports_tcgen05_wgemm();
+#else
+  return device_supports_sm120_wgemm();
+#endif
+}
+
+PrefillMmaMode resolve_prefill_mma(bool force_native) {
+  static const auto requested = [] {
+    const char* value = std::getenv("INGINE_PREFILL_MMA");
+    const std::string_view mode = value ? value : "";
+    if (mode == "bf16") return PrefillMmaMode::Bf16;
+    if (mode == "native") return PrefillMmaMode::Native;
+    if (mode == "nvfp4") return PrefillMmaMode::Nvfp4Only;
+    if (mode == "mxfp8") return PrefillMmaMode::Mxfp8Only;
+    return PrefillMmaMode::Auto;
+  }();
+  const auto mode = force_native ? PrefillMmaMode::Native : requested;
+  if (mode == PrefillMmaMode::Bf16) return mode;
+  if (native_wgemm_available()) return mode == PrefillMmaMode::Auto ? PrefillMmaMode::Native : mode;
+  if (mode == PrefillMmaMode::Auto) return PrefillMmaMode::Bf16;
+  throw std::runtime_error("prefill: native wgemm is unavailable for the current GPU and build");
+}
+
 void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, const MoeWork& work,
                        cudaStream_t stream) {
+  require_native_wgemm();
   auto launch = [&]<int K>() {
     const auto* bits = reinterpret_cast<const uint16_t*>(src);
     if (fmt == FMT_NVFP4)
@@ -1223,10 +1360,21 @@ void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, c
   }
 }
 
+#ifdef INGINE_WGEMM_SM10X
+void quantize_nvfp4_head_rows(const __nv_bfloat16* src, int lda, int rows, uint8_t* codes,
+                              uint8_t* scales, float* factors, cudaStream_t stream) {
+  constexpr int threads = ((kHidden / 16 + 31) / 32) * 32;
+  quantize_nvfp4_head_rows_kernel<<<rows, threads, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(src), codes, scales, factors, lda);
+  const auto status = cudaGetLastError();
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+#endif
+
 bool moe_fused_combine_enabled(bool tp) {
   configured_combine_gn();  // Validate launch settings before allocating prefill scratch.
   configured_tile_group();
-  configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", kDefaultFusedNvfp4);
   configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", true);
   return configured_switch("INGINE_PREFILL_FUSED_COMBINE", tp);
 }
@@ -1240,7 +1388,7 @@ const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat
                                           __nv_bfloat16* act, cudaStream_t stream) {
   const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
   const bool fuse = !env || !*env || std::strtol(env, nullptr, 10) != 0;
-  const bool nvfp4 = configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", true);
+  const bool nvfp4 = configured_switch("INGINE_PREFILL_FUSED_NVFP4_QUANT", kDefaultFusedNvfp4);
   const bool aligned = (reinterpret_cast<uintptr_t>(act) & 127) == 0;
   const bool discard = configured_switch("INGINE_PREFILL_MOE_DISCARD_L2", aligned);
   if (!act) throw std::invalid_argument("prefill MoE gate/up requires activation scratch");

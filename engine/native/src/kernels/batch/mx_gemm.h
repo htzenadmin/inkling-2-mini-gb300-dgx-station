@@ -27,15 +27,21 @@ class MxGemm {
   void run(const std::uint8_t* a, const std::uint8_t* a_sf, const std::uint8_t* w, const std::uint8_t* w_sf,
            __nv_bfloat16* c, int ldc, int M, int N, int K, cudaStream_t stream);
 
+  // Returns false when the toolkit has no FP32-output algorithm for this shape.
+  bool run_fp32(const std::uint8_t* a, const std::uint8_t* a_sf, const std::uint8_t* w, const std::uint8_t* w_sf,
+                 float* c, int ldc, int M, int N, int K, cudaStream_t stream);
+
   static constexpr std::size_t WORKSPACE_BYTES = std::size_t(32) << 20;
 
  private:
   struct Plan;
-  Plan& plan(int M, int N, int K, int ldc);
+  Plan* plan(int M, int N, int K, int ldc, bool fp32);
+  bool matmul(const std::uint8_t* a, const std::uint8_t* a_sf, const std::uint8_t* w, const std::uint8_t* w_sf,
+              void* c, int ldc, int M, int N, int K, bool fp32, cudaStream_t stream);
 
   cublasLtHandle_t handle_ = nullptr;
   void* workspace_ = nullptr;
-  std::map<std::tuple<int, int, int, int>, Plan*> plans_;
+  std::map<std::tuple<int, int, int, int, bool>, Plan*> plans_;
 };
 
 }  // namespace ingine::kernels::bdraft

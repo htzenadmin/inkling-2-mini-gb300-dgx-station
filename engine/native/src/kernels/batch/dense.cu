@@ -3,12 +3,17 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4.cuh"
 #include "kernels/common/pico12.cuh"
+#ifdef INGINE_WGEMM_SM10X
+#include "kernels/prefill/tcgen05.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <math_constants.h>
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace ingine::kernels::batch {
@@ -1093,6 +1098,51 @@ struct HeadNvfp4TopkArgs {
   kernels::head::Candidate* partials;  // [M, ntiles, 16]
 };
 
+template <int Threads>
+__device__ __forceinline__ void write_head_topk16_tile(const HeadNvfp4TopkArgs& p, int m0, int ntile,
+                                                       int m_rows, int n_rows,
+                                                       const float (*tile_logits)[NVFP4_TILED_TN]) {
+  constexpr int TN = NVFP4_TILED_TN, NW = Threads / 32;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#pragma unroll 1
+  for (int r = warp; r < m_rows; r += NW) {
+    const int grow = m0 + r;
+    float vals[4];
+    int ids[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const int col = c * 32 + lane;
+      vals[c] = tile_logits[r][col];
+      ids[c] = (col < n_rows) ? (p.w.v_begin + ntile * TN + col) : 0x7fffffff;
+    }
+    auto* out_row = p.partials + (std::size_t(grow) * p.ntiles + ntile) * 16;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      float bv = vals[0];
+      int bi = ids[0];
+      int bs = 0;
+#pragma unroll
+      for (int c = 1; c < 4; ++c) {
+        if (better(vals[c], ids[c], bv, bi)) {
+          bv = vals[c];
+          bi = ids[c];
+          bs = c;
+        }
+      }
+      float wv = bv;
+      int wi = bi;
+      lanes_best<32>(wv, wi);
+      if (lane == 0) out_row[k] = kernels::head::Candidate{wv, wi};
+      if (bi == wi && bv == wv) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          if (c == bs) vals[c] = -INFINITY;
+        }
+      }
+    }
+  }
+}
+
 template <class C>
 struct Nvfp4TopkSmem {
   static constexpr int TILE_BYTES = C::TM * C::TN * int(sizeof(float));
@@ -1216,39 +1266,115 @@ __global__ void __launch_bounds__(C::NT, 2) head_nvfp4_topk16_kernel(const HeadN
   }
   __syncthreads();
 
-  constexpr int NW = NT / 32;
-  for (int r = warp; r < m_rows; r += NW) {
-    const int grow = mtile * TM + r;
-    float vals[4];
-    int ids[4];
+  write_head_topk16_tile<NT>(p, mtile * TM, ntile, m_rows, n_rows, tile_logits);
+}
+
+#ifdef INGINE_WGEMM_SM10X
+namespace tc = prefill::tcgen05;
+
+struct HeadNvfp4Activation {
+  uint8_t* codes;
+  uint8_t* scales;
+  float* factors;
+};
+
+constexpr std::size_t head_align(std::size_t bytes) { return (bytes + 255) & ~std::size_t(255); }
+
+std::size_t head_nvfp4_activation_bytes(int M) {
+  return head_align(std::size_t(M) * (H / 2)) + head_align(std::size_t(M) * (H / 16)) +
+         head_align(std::size_t(M) * sizeof(float));
+}
+
+HeadNvfp4Activation head_nvfp4_activation(void* ws, std::size_t offset, int M) {
+  auto* codes = static_cast<uint8_t*>(ws) + head_align(offset);
+  auto* scales = codes + head_align(std::size_t(M) * (H / 2));
+  return {codes, scales, reinterpret_cast<float*>(scales + head_align(std::size_t(M) * (H / 16)))};
+}
+
+bool use_tcgen05_draft_head() {
+  const char* env = std::getenv("INGINE_SM103_TCGEN05_DRAFT_HEAD");
+  const std::string_view value = env ? env : "";
+  if (value == "0") return false;
+  if (value == "1") return true;
+  if (!value.empty() && value != "auto")
+    throw std::invalid_argument("INGINE_SM103_TCGEN05_DRAFT_HEAD must be auto, 0 or 1");
+#ifdef INGINE_WGEMM_SM103
+  return true;
+#else
+  return false;
+#endif
+}
+
+template <int TM, bool Ultra>
+__global__ void __launch_bounds__(tc::kThreads, 2)
+    head_nvfp4_topk16_sm103_kernel(const HeadNvfp4TopkArgs p, const HeadNvfp4Activation act) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+#if __CUDA_ARCH__ != 1030
+  static_assert(!Ultra);
+#endif
+  constexpr int TN = NVFP4_TILED_TN, Stages = 2;
+  static_assert(TN == tc::kWeightRows && H == 2304);
+  using S = tc::Stage<true, Ultra, Stages>;
+  extern __shared__ __align__(1024) uint8_t head_smem[];
+  __shared__ uint32_t tmem;
+  __shared__ uint64_t barrier[Stages];
+
+  const int tid = threadIdx.x, ntile = blockIdx.y;
+  const int m0 = blockIdx.x * TM, n0 = ntile * TN;
+  const int m_rows = min(TM, p.M - m0), n_rows = min(TN, p.w.rows - n0);
+  const int n = tc::token_tile(m_rows), a_id = tid < m_rows ? m0 + tid : -1;
+  tc::accumulate<true, H, Ultra, Stages, true>(
+      head_smem, tmem, barrier, n, n_rows, a_id, p.w.codes + std::size_t(n0) * (H / 2),
+      act.codes, p.w.scales + std::size_t(n0) * (H / 16), act.scales);
+  auto* tile_logits = reinterpret_cast<float (*)[TN]>(head_smem);
+  auto* row_scales = reinterpret_cast<float*>(head_smem) + TM * TN;
+  if (a_id >= 0) row_scales[tid] = p.w.outer_scale * __ldg(act.factors + a_id);
+  __syncthreads();
+
+  const uint32_t row_address = tmem + (uint32_t(tid / 32) * 32 << 16);
+  for (int row = 0; row < m_rows; row += 8) {
+    __syncwarp();
+    uint32_t v[8];
+    tc::load_acc(row_address + row, v);
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      const int col = c * 32 + lane;
-      vals[c] = tile_logits[r][col];
-      ids[c] = (col < n_rows) ? (p.w.v_begin + ntile * TN + col) : 0x7fffffff;
-    }
-    auto* out_row = p.partials + (std::size_t(grow) * p.ntiles + ntile) * 16;
-#pragma unroll
-    for (int k = 0; k < 16; ++k) {
-      float bv = vals[0];
-      int bi = ids[0];
-      int bs = 0;
-#pragma unroll
-      for (int c = 1; c < 4; ++c) {
-        if (better(vals[c], ids[c], bv, bi)) {
-          bv = vals[c];
-          bi = ids[c];
-          bs = c;
-        }
+    for (int i = 0; i < 8; ++i) {
+      if (row + i < m_rows) {
+        tile_logits[row + i][tid] = tid < n_rows ? __uint_as_float(v[i]) * row_scales[row + i] : -INFINITY;
       }
-      float wv = bv;
-      int wi = bi;
-      lanes_best<32>(wv, wi);
-      if (lane == 0) out_row[k] = kernels::head::Candidate{wv, wi};
-      if (bi == wi && bv == wv) vals[bs] = -INFINITY;
     }
   }
+  tc::release(tmem, S::tmem_cols(n));
+  write_head_topk16_tile<tc::kThreads>(p, m0, ntile, m_rows, n_rows, tile_logits);
+#endif
 }
+
+template <int TM>
+void launch_tcgen05_topk16(const HeadNvfp4TopkArgs& a, const HeadNvfp4Activation& act, cudaStream_t stream) {
+#ifdef INGINE_WGEMM_SM103
+  constexpr bool ultra = true;
+#else
+  constexpr bool ultra = false;
+#endif
+  constexpr int stages = 2;
+  using S = tc::Stage<true, ultra, stages>;
+  constexpr int staging = stages * S::bytes(TM), epilogue = TM * (NVFP4_TILED_TN + 1) * sizeof(float);
+  constexpr int smem = staging > epilogue ? staging : epilogue;
+  static_assert(smem + 1024 <= 228 * 1024 / 2);
+  static thread_local int configured_device = -1;
+  int device;
+  if (cudaGetDevice(&device) != cudaSuccess)
+    throw std::runtime_error("batch tcgen05 draft head: device query failed");
+  if (device != configured_device) {
+    if (cudaFuncSetAttribute(head_nvfp4_topk16_sm103_kernel<TM, ultra>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+      throw std::runtime_error("batch tcgen05 draft head: shared memory attribute failed");
+    configured_device = device;
+  }
+  head_nvfp4_topk16_sm103_kernel<TM, ultra>
+      <<<dim3((a.M + TM - 1) / TM, a.ntiles), tc::kThreads, smem, stream>>>(a, act);
+  if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("batch tcgen05 draft head: launch failed");
+}
+#endif
 
 constexpr int TOPK_RED_THREADS = 128;
 constexpr int TOPK_GROUP_TILES = 32;  // 32 * 16 = 512 candidates per stage-1 CTA
@@ -1521,7 +1647,11 @@ std::size_t head_topk16_nvfp4_workspace_bytes(int M, int rows) {
   const int groups = (ntiles + TOPK_GROUP_TILES - 1) / TOPK_GROUP_TILES;
   const std::size_t p_bytes = std::size_t(M) * ntiles * 16 * sizeof(kernels::head::Candidate);
   const std::size_t s_bytes = std::size_t(M) * groups * 16 * sizeof(kernels::head::Candidate);
-  return ((p_bytes + 255) / 256 * 256) + s_bytes;
+  const std::size_t base = ((p_bytes + 255) / 256 * 256) + s_bytes;
+#ifdef INGINE_WGEMM_SM10X
+  if (M > 16) return head_align(base) + head_nvfp4_activation_bytes(M);
+#endif
+  return base;
 }
 
 void head_topk16_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, void* ws,
@@ -1536,6 +1666,16 @@ void head_topk16_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
   const std::size_t p_bytes = (std::size_t(M) * ntiles * 16 * sizeof(kernels::head::Candidate) + 255) / 256 * 256;
   auto* stage1 = reinterpret_cast<kernels::head::Candidate*>(static_cast<std::uint8_t*>(ws) + p_bytes);
   const HeadNvfp4TopkArgs a{A, w, lda, M, ntiles, partials};
+#ifdef INGINE_WGEMM_SM10X
+  const auto addresses = reinterpret_cast<uintptr_t>(w.codes) | reinterpret_cast<uintptr_t>(w.scales) |
+                         reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(ws);
+  if (M > 16 && lda >= H && (addresses & 15u) == 0 && use_tcgen05_draft_head()) {
+    const auto act = head_nvfp4_activation(ws, p_bytes + std::size_t(M) * groups * 16 * sizeof(*stage1), M);
+    prefill::quantize_nvfp4_head_rows(A, lda, M, act.codes, act.scales, act.factors, stream);
+    if (M <= 128) launch_tcgen05_topk16<64>(a, act, stream);
+    else launch_tcgen05_topk16<128>(a, act, stream);
+  } else
+#endif
   if (M <= 32) launch_nvfp4_topk16<Nvfp4Cfg32>(a, stream);
   else launch_nvfp4_topk16<Nvfp4Cfg64>(a, stream);
   reduce_topk16_kernel<4, false><<<dim3(groups, M), TOPK_RED_THREADS, 0, stream>>>(

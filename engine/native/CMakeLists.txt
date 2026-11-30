@@ -1,8 +1,7 @@
 # Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 cmake_minimum_required(VERSION 3.28)
 
-# ingine is compiled only for sm_120a (RTX 5090 class). Set and validate the architecture before
-# CUDA compiler detection.
+# Select an architecture-specific Blackwell target before CUDA compiler detection.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build")
 endif()
@@ -10,6 +9,13 @@ if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^(120a|121a|100a|103a)$")
   message(FATAL_ERROR
     "ingine supports CMAKE_CUDA_ARCHITECTURES in {120a,121a,100a,103a}; got "
     "'${CMAKE_CUDA_ARCHITECTURES}'")
+endif()
+
+set(INGINE_CUDA_ARCH "${CMAKE_CUDA_ARCHITECTURES}")
+# CMake 3.28 cannot validate the datacenter Blackwell a-suffix during detection.
+# Pass the architecture explicitly to nvcc for these builds.
+if(INGINE_CUDA_ARCH MATCHES "^(100a|103a)$")
+  set(CMAKE_CUDA_ARCHITECTURES OFF)
 endif()
 
 # Prefer the installer's private toolkit, then /opt/cuda, when nvcc is not chosen explicitly.
@@ -80,7 +86,7 @@ endforeach()
 set(INKLING_COMM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../tp_comm" CACHE PATH
     "Source directory containing the inkling_comm CMake project")
 if(EXISTS "${INKLING_COMM_SOURCE_DIR}/CMakeLists.txt" AND NOT TARGET inkling_comm::inkling_comm)
-  set(INKLING_COMM_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CACHE STRING
+  set(INKLING_COMM_CUDA_ARCHITECTURES "${INGINE_CUDA_ARCH}" CACHE STRING
       "CUDA architectures for libinkling_comm")
   add_subdirectory("${INKLING_COMM_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/tp_comm")
 endif()

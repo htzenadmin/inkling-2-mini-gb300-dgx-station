@@ -85,6 +85,7 @@ void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
 
 // Fused NVFP4 head + exact top-16 candidate selection per row (raw logits before softcap, tie-break by lowest global id).
 // Supports arbitrary M >= 1 (K = 2304). ws must hold head_topk16_nvfp4_workspace_bytes(M, w.rows) bytes.
+// On GB300 the draft path quantizes A to NVFP4 for M > 16 by default.
 // Writes descending top-16 values to out_vals [M, 16] and global token ids to out_ids [M, 16].
 std::size_t head_topk16_nvfp4_workspace_bytes(int M, int rows);
 void head_topk16_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, void* ws,

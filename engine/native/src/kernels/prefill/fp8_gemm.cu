@@ -14,6 +14,16 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#ifdef INGINE_WGEMM_SM10X
+#include "core/device.h"
+#include <cublasLt.h>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#endif
+
 namespace ingine::kernels::prefill {
 namespace {
 
@@ -486,6 +496,169 @@ void launch_fp8_dense_gemm(const uint8_t* A, const float* a_scale, int lda,
 
 }  // namespace
 
+#ifdef INGINE_WGEMM_SM10X
+namespace {
+
+void check_lt(cublasStatus_t status, const char* operation) {
+  if (status != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error(std::string("FP8 OUTER_VEC_32F: ") + operation + ", cuBLAS status " +
+                             std::to_string(static_cast<int>(status)));
+}
+
+struct Fp8Plan {
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t w = nullptr, a = nullptr, c = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+
+  ~Fp8Plan() {
+    if (w) cublasLtMatrixLayoutDestroy(w);
+    if (a) cublasLtMatrixLayoutDestroy(a);
+    if (c) cublasLtMatrixLayoutDestroy(c);
+    if (op) cublasLtMatmulDescDestroy(op);
+  }
+
+  void scale_pointers(const float* a_scale, const float* w_scale) const {
+    check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale, sizeof(w_scale)),
+             "set weight scales");
+    check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scale, sizeof(a_scale)),
+             "set activation scales");
+  }
+};
+
+}  // namespace
+
+struct Fp8LtGemm::Impl {
+  using Key = std::tuple<int, int, int, int, int, int, bool>;
+  cublasLtHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  cudaStream_t stream = nullptr;
+  std::map<Key, std::unique_ptr<Fp8Plan>> plans;
+
+  ~Impl() {
+    plans.clear();
+    if (workspace) cudaFree(workspace);
+    if (handle) cublasLtDestroy(handle);
+  }
+
+  std::unique_ptr<Fp8Plan> plan(int M, int N, int K, int lda, int ldb, int ldc, bool c_fp32,
+                               const float* a_scale, const float* w_scale) {
+    auto p = std::make_unique<Fp8Plan>();
+    check_lt(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "create descriptor");
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    check_lt(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "transpose A");
+    check_lt(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "transpose B");
+    const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+    for (auto attr : {CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_DESC_B_SCALE_MODE}) {
+      const auto status = cublasLtMatmulDescSetAttribute(p->op, attr, &mode, sizeof(mode));
+      if (status == CUBLAS_STATUS_NOT_SUPPORTED) return nullptr;
+      check_lt(status, "OUTER_VEC_32F scale mode");
+    }
+    // Column-major C^T[N,M] = W^T[N,K] * A[K,M]. The scales are N on the
+    // weight operand and M on the activation operand.
+    check_lt(cublasLtMatrixLayoutCreate(&p->w, CUDA_R_8F_E4M3, K, N, ldb), "layout W");
+    check_lt(cublasLtMatrixLayoutCreate(&p->a, CUDA_R_8F_E4M3, K, M, lda), "layout A");
+    check_lt(cublasLtMatrixLayoutCreate(&p->c, c_fp32 ? CUDA_R_32F : CUDA_R_16BF, N, M, ldc), "layout C");
+    p->scale_pointers(a_scale, w_scale);
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    check_lt(cublasLtMatmulPreferenceCreate(&pref), "create preference");
+    const std::unique_ptr<std::remove_pointer_t<cublasLtMatmulPreference_t>,
+                          decltype(&cublasLtMatmulPreferenceDestroy)>
+        preference(pref, cublasLtMatmulPreferenceDestroy);
+    const std::size_t bytes = kWorkspaceBytes;
+    check_lt(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &bytes, sizeof(bytes)), "workspace preference");
+
+    static const bool debug = [] {
+      const char* env = std::getenv("INGINE_SM103_CUBLASLT_FP8_DEBUG");
+      return env && std::strcmp(env, "1") == 0;
+    }();
+    auto pick = [&](bool fast_accum) {
+      constexpr int candidates = 8;
+      cublasLtMatmulHeuristicResult_t results[candidates]{};
+      int found = 0;
+      // With beta=0, C and D share the output layout and pointer. The
+      // heuristic still needs both layouts even though C is not read.
+      const auto status =
+          cublasLtMatmulAlgoGetHeuristic(handle, p->op, p->w, p->a, p->c, p->c, pref, candidates, results, &found);
+      auto* end = results + (status == CUBLAS_STATUS_SUCCESS ? found : 0);
+      const auto* selected = std::find_if(results, end, [](const auto& result) {
+        return result.state == CUBLAS_STATUS_SUCCESS;
+      });
+      if (debug) {
+        const int state = selected != end ? int(selected->state) : found ? int(results[0].state) : -1;
+        std::fprintf(stderr,
+                     "[fp8-lt] M=%d N=%d K=%d lda=%d ldb=%d ldc=%d fp32=%d fast_accum=%d status=%d found=%d algo_state=%d\n",
+                     M, N, K, lda, ldb, ldc, int(c_fp32), int(fast_accum), int(status), found, state);
+      }
+      if (status == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+      check_lt(status, "heuristic");
+      if (selected == end) return false;
+      p->algo = selected->algo;
+      return true;
+    };
+
+    if (!pick(false)) {
+      const int8_t fast_accum = 1;
+      const auto status = cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                                                         &fast_accum, sizeof(fast_accum));
+      if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_INVALID_VALUE) return nullptr;
+      check_lt(status, "set fast accumulation");
+      if (!pick(true)) return nullptr;
+    }
+    return p;
+  }
+};
+
+Fp8LtGemm::Fp8LtGemm(cudaStream_t stream) : impl_(std::make_unique<Impl>()) {
+  impl_->stream = stream;
+  check_lt(cublasLtCreate(&impl_->handle), "create handle");
+  CUDA_CHECK(cudaMalloc(&impl_->workspace, kWorkspaceBytes));
+}
+
+std::unique_ptr<Fp8LtGemm> Fp8LtGemm::create(cudaStream_t stream) {
+  if (!device_supports_tcgen05_wgemm()) return nullptr;
+  const char* env = std::getenv("INGINE_SM103_CUBLASLT_FP8");
+  if (!env || !*env || std::strcmp(env, "0") == 0) return nullptr;
+  if (std::strcmp(env, "1") != 0)
+    throw std::invalid_argument("INGINE_SM103_CUBLASLT_FP8 must be 0 or 1");
+  return std::unique_ptr<Fp8LtGemm>(new Fp8LtGemm(stream));
+}
+
+bool Fp8LtGemm::run(const uint8_t* a, const float* a_scale, int lda, const void* w, const float* w_scale, int ldb,
+                   void* c, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream) {
+  if (stream != impl_->stream) return false;
+  for (const void* ptr : {static_cast<const void*>(a), static_cast<const void*>(a_scale), w,
+                          static_cast<const void*>(w_scale), static_cast<const void*>(c)}) {
+    if (reinterpret_cast<uintptr_t>(ptr) & 15u) return false;
+  }
+  const Impl::Key key{M, N, K, lda, ldb, ldc, c_fp32};
+  auto it = impl_->plans.find(key);
+  if (it == impl_->plans.end()) {
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    it = impl_->plans.emplace(key, impl_->plan(M, N, K, lda, ldb, ldc, c_fp32, a_scale, w_scale)).first;
+  }
+  if (!it->second) return false;
+  auto& p = *it->second;
+  p.scale_pointers(a_scale, w_scale);
+  const float alpha = 1.f, beta = 0.f;
+  const auto status = cublasLtMatmul(impl_->handle, p.op, &alpha, w, p.w, a, p.a, &beta,
+                                     c, p.c, c, p.c, &p.algo, impl_->workspace, kWorkspaceBytes, stream);
+  if (status == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+  check_lt(status, "matmul");
+  return true;
+}
+#else
+struct Fp8LtGemm::Impl {};
+std::unique_ptr<Fp8LtGemm> Fp8LtGemm::create(cudaStream_t) { return nullptr; }
+bool Fp8LtGemm::run(const uint8_t*, const float*, int, const void*, const float*, int,
+                   void*, int, bool, int, int, int, cudaStream_t) { return false; }
+#endif
+
+Fp8LtGemm::~Fp8LtGemm() = default;
+
 void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q, float* scale, cudaStream_t stream) {
   if (M <= 0 || K <= 0 || K % 8 != 0 || ldx < K)
     throw std::invalid_argument("quantize_fp8_rows: invalid shape");
@@ -498,9 +671,12 @@ void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q
 
 void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
                     const void* B_q, const float* b_scale, int ldb,
-                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count) {
+                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count, Fp8LtGemm* lt) {
   if (M <= 0 || N <= 0 || K <= 0 || K % 64 != 0 || lda % 16 != 0 || ldb % 16 != 0 || sm_count <= 0)
     throw std::invalid_argument("fp8_dense_gemm: unsupported shape or alignment");
+#ifdef INGINE_WGEMM_SM10X
+  if (lt && lt->run(A_q, a_scale, lda, B_q, b_scale, ldb, C, ldc, c_fp32, M, N, K, stream)) return;
+#endif
   static const bool legacy = [] {
     const char* value = std::getenv("INGINE_FP8_GEMM_LEGACY");
     return value && value[0] == '1' && value[1] == '\0';

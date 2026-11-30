@@ -389,9 +389,13 @@ __global__ void __launch_bounds__(2 * ROWS_) expert_kernel(const Args g) {
 // Router selection, warp per token (prefill::moe_topk's arithmetic): top-8 of s + bias (descending, lowest expert on
 // ties), s = sigmoid; wts = 8 s / (sum s + 1e-20). No counts: route_kernel counts the pairs itself.
 __global__ void __launch_bounds__(256) topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                                                   int T, int* __restrict__ idx, float* __restrict__ wts) {
+                                                   int T, int* __restrict__ idx, float* __restrict__ wts,
+                                                   const int* live_rows) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const int t = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+#ifdef INGINE_BATCH_SM10X
+  if (live_rows) T = *live_rows;
+#endif
   if (t >= T) return;
   float sc[4], key[4];
 #pragma unroll
@@ -445,6 +449,9 @@ __global__ void __launch_bounds__(1024) route_kernel(const int* __restrict__ idx
   if (tid < kExperts) cnt[tid] = 0, cursor[tid] = 0;
   __syncthreads();
   asm volatile("griddepcontrol.wait;" ::: "memory");  // idx
+#ifdef INGINE_BATCH_SM10X
+  if (w.live_rows) T = *w.live_rows;
+#endif
   for (int p = tid; p < T * kTopK; p += blockDim.x) atomicAdd(&cnt[idx[p]], 1);
   __syncthreads();
   // warp 0: exclusive scans of the pair and tile counts over the experts (4 per lane)
@@ -514,7 +521,8 @@ void launch(const Args& g, int T, cudaStream_t stream) {
 // in 64-row items (48 KB, 32 KB).
 template <int FMT, Mode MODE, int K, int I_LOCAL, bool OUT_F32 = false>
 void dispatch(const Args& g, int T, cudaStream_t stream) {
-  if (moe_tile_rows(T) == 16) launch<FMT, MODE, K, 16, 128, I_LOCAL, OUT_F32>(g, T, stream);
+  const int tile = g.w.live_rows ? g.w.tile_rows : moe_tile_rows(T);
+  if (tile == 16) launch<FMT, MODE, K, 16, 128, I_LOCAL, OUT_F32>(g, T, stream);
   else launch<FMT, MODE, K, 32, 64, I_LOCAL, OUT_F32>(g, T, stream);
 }
 
@@ -549,14 +557,15 @@ int moe_tiles_capacity(int max_T) {
 
 void moe_select(const float* logits, const float* bias, int T, int* idx, float* wts, const MoeWork& w,
                 cudaStream_t stream) {
-  topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts);
+  topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts, w.live_rows);
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(1);
   cfg.blockDim = dim3(1024);
   cfg.stream = stream;
   cudaLaunchAttribute pdl = pdl_attribute();
   cfg.attrs = &pdl, cfg.numAttrs = 1;
-  if (cudaLaunchKernelEx(&cfg, route_kernel, static_cast<const int*>(idx), T, moe_tile_rows(T), w) != cudaSuccess)
+  const int tile = w.live_rows ? w.tile_rows : moe_tile_rows(T);
+  if (cudaLaunchKernelEx(&cfg, route_kernel, static_cast<const int*>(idx), T, tile, w) != cudaSuccess)
     throw std::runtime_error("batch moe: route launch failed");
 }
 
@@ -762,6 +771,9 @@ __global__ void __launch_bounds__(Rows * 2) native_expert_kernel(NativeArgs g) {
 
 template <bool Up, bool F32>
 void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows, const NativeArgs& g, cudaStream_t stream) {
+#ifdef INGINE_BATCH_SM10X
+  throw std::runtime_error("Wave 3 native batch MoE requires sm_120a; use grouped tcgen05 MoE");
+#else
   if ((tt != 16 && tt != 32) || (rows != 64 && rows != 128) || (e.inter != kInter && e.inter != kInter / 2))
     throw std::invalid_argument("unsupported native batch MoE tile or width");
   cudaLaunchAttribute pdl = pdl_attribute();
@@ -786,11 +798,15 @@ void launch_native_expert(const prefill::MoeExperts& e, int T, int tt, int rows,
   else if (e.fmt == 0) dispatch.template operator()<0, kInter / 2>();
   else if (e.inter == kInter) dispatch.template operator()<1, kInter>();
   else dispatch.template operator()<1, kInter / 2>();
+#endif
 }
 
 }  // namespace
 
 bool native_moe_supported() {
+#ifdef INGINE_BATCH_SM10X
+  return false;
+#else
   cudaFuncAttributes attr{};
   int device = 0, major = 0;
   const bool ok = cudaGetDevice(&device) == cudaSuccess &&
@@ -800,6 +816,7 @@ bool native_moe_supported() {
                   attr.binaryVersion >= 120 && attr.ptxVersion >= 120;
   if (!ok) (void)cudaGetLastError();
   return ok;
+#endif
 }
 
 prefill::MoeWork native_input_work(int fmt, int T, prefill::MoeWork work, __nv_bfloat16* act) {

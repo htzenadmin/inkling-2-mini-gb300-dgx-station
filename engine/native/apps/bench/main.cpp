@@ -172,7 +172,11 @@ int main(int argc, char** argv) {
   ap.option("--tp-wire", "{bf16,fp32,bf16-moe}", "reduction wire precision (default INKLING_TP_WIRE or fp32)",
             &tp_wire, {"bf16", "fp32", "bf16-moe"});
   ap.flag("--tp-profile", "Time every CUDA-graph reduction and the head exchange", &tp_profile);
+#ifdef INGINE_WGEMM_SM10X
+  ap.option("--prefill-chunk", "", "tokens per prefill chunk (1..16384)", &prefill_chunk);
+#else
   ap.option("--prefill-chunk", "", "tokens per prefill chunk", &prefill_chunk);
+#endif
   ap.flag("--cold-prefill", "Disable prompt checkpoint and prefix reuse", &cold_prefill);
   ap.flag("--dense-fp8", "", &dense_fp8);
   ap.flag("--dense-pico12", "Bit-exact PICO12 dense projections and head", &dense_pico12);

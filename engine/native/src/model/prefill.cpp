@@ -8,10 +8,12 @@
 // The mixes and the embedding are ModelCore's decode kernels (per-row CTAs, any row count). Ablation of the
 // attention / MLP writes happens inside the mixes that consume them, as in the decode step.
 #include "model/prefill.h"
+#include "model/mx_dense.h"
 #include "model/tp_runtime.h"
 
 #include "core/device.h"
 #include "ingine/generator.h"
+#include "kernels/common/device_info.h"
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
 
@@ -107,10 +109,19 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   gpre_ = fpre_ + C * H;
   wscratch_ = (w.dense_fp8 || w.dense_pico12) ? bf16(std::size_t(layout_.projection_rows(true)) * H) : nullptr;
   const char* fp8_env = std::getenv("INGINE_PREFILL_FP8_DENSE");
-  fp8_dense_ = w.dense_fp8 && (!fp8_env || !*fp8_env || std::strtol(fp8_env, nullptr, 10) != 0);
+  fp8_dense_ = w.dense_fp8 && (fp8_env && *fp8_env ? std::strtol(fp8_env, nullptr, 10) != 0 : !pk::device_supports_tcgen05_wgemm());
   if (fp8_dense_) {
+    if (pk::device_supports_tcgen05_wgemm()) fp8_sm_count_ = kernels::device_sm_count();
+    fp8_lt_ = pk::Fp8LtGemm::create(stream_);
     xq_ = static_cast<std::uint8_t*>(alloc(std::max(3 * C * H, C * layout_.q_dim_local)));
     x_scale_ = f32(3 * C);
+  }
+  if (w.dense_mxfp8 && max_chunk >= 128) {
+    const int width = std::max(H, layout_.q_dim_local);
+    mx_gemm_ = std::make_unique<kernels::bdraft::MxGemm>();
+    mx_input_ = {static_cast<uint8_t*>(alloc(C * width)),
+                 static_cast<uint8_t*>(alloc(kernels::bdraft::mx_sf_bytes(max_chunk, width)))};
+    if (tp_) mx_projection_scratch_ = bf16(C * layout_.projection_rows(true));
   }
   if (loopcd.uses_ref_coda()) ref_logits_ = f32(UNPADDED_VOCAB);
   ids_ = static_cast<std::int64_t*>(alloc(C * 8));
@@ -120,7 +131,8 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
 Prefiller::~Prefiller() = default;
 
 std::size_t Prefiller::device_bytes() const {
-  std::size_t n = 0;
+  std::size_t n = fp8_lt_ ? pk::Fp8LtGemm::kWorkspaceBytes : 0;
+  if (mx_gemm_) n += kernels::bdraft::MxGemm::WORKSPACE_BYTES;
   for (const auto& b : storage_) n += b.bytes;
   return n;
 }
@@ -149,6 +161,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     throw std::invalid_argument("Prefiller requires reference coda workspace for this state");
   const Weights& w = w_;
   const int kv = layout_.kv_dim_local, q = layout_.q_dim_local;
+  const bool use_mx = mx_gemm_ && T >= 128;
   static const bool optimize = [] {
     const char* env = std::getenv("INGINE_PREFILL_OPT");
     return !env || !*env || std::strtol(env, nullptr, 10) != 0;
@@ -181,7 +194,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   }();
   static const bool gate_fuse = [] {
     const char* env = std::getenv("INGINE_PREFILL_GATE_FUSE");
-    return !env || !*env || std::strtol(env, nullptr, 10) != 0;
+    return env && *env ? std::strtol(env, nullptr, 10) != 0 : !pk::device_supports_tcgen05_wgemm();
   }();
   static const bool loop_tc = [] {
     const char* env = std::getenv("INGINE_PREFILL_LOOP_TC");
@@ -369,7 +382,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int l = VISITS[wv].layer, p = VISITS[wv].pass;
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
-    const bool fp8_proj = fp8_dense_ && T >= 64 && layer.wproj.fp8();
+    const bool fp8_proj = !use_mx && fp8_dense_ && T >= 64 && layer.wproj.fp8();
     const bool direct_fp8 = msgs && use_loop_tc && fp8_proj;
     const bool boundary = l % BLOCK == 0;
     const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_, coda_pass);
@@ -456,12 +469,17 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = layout_.projection_rows(layer.full);
     const bool single = !layer.full && !msgs;
-    if (fp8_proj) {
+    if (use_mx) {
+      project_mxfp8(layer, xin_, single, T, proj_, R, mx_input_, mx_projection_scratch_, *mx_gemm_,
+                    [&](const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* c, int rows) {
+                      gemm_->run(a, H, b, H, c, R, false, T, rows, H, s);
+                    }, s);
+    } else if (fp8_proj) {
       const auto* wp_q = static_cast<const std::uint8_t*>(layer.wproj.w.data);
       const float* wp_sc = f32p(layer.wproj.scale);
       if (single) {
         pk::quantize_fp8_rows(xin_, H, T, H, xq_, x_scale_, s);
-        pk::fp8_dense_gemm(xq_, x_scale_, H, wp_q, wp_sc, H, proj_, R, false, T, R, H, s);
+        pk::fp8_dense_gemm(xq_, x_scale_, H, wp_q, wp_sc, H, proj_, R, false, T, R, H, s, fp8_sm_count_, fp8_lt_.get());
       } else {
         if (!direct_fp8) pk::quantize_fp8_rows(xin_, H, 3 * T, H, xq_, x_scale_, s);
         struct Part {
@@ -476,7 +494,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
           if (part.begin >= R) break;
           pk::fp8_dense_gemm(xq_ + std::size_t(part.input) * slab, x_scale_ + std::size_t(part.input) * T, H,
                              wp_q + std::size_t(part.begin) * H, wp_sc + part.begin, H, proj_ + part.begin, R, false,
-                             T, part.end - part.begin, H, s);
+                             T, part.end - part.begin, H, s, fp8_sm_count_, fp8_lt_.get());
         }
       }
     } else {
@@ -575,12 +593,17 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const bool wo_fp32 = tp_ && !tp_->bf16_wire(2 * v);
     void* wo_product = wo_fp32 ? static_cast<void*>(partial_) : wo_out_;
     static const bool fp8_wo = []{ const char* e = std::getenv("INGINE_PREFILL_FP8_WO"); return !e || !*e || std::strtol(e, nullptr, 10) != 0; }();
-    if (fp8_dense_ && fp8_wo && T >= 64 && layer.wo.fp8()) {
-      pk::quantize_fp8_rows(attn_out_, q, T, q, xq_, x_scale_, s);
-      pk::fp8_dense_gemm(xq_, x_scale_, q, layer.wo.w.data, f32p(layer.wo.scale), q, wo_product, H, wo_fp32, T, H, q, s);
-    } else {
-      const __nv_bfloat16* wo = bf16_rows(layer.wo);
-      gemm_->run(attn_out_, q, wo, q, wo_product, H, wo_fp32, T, H, q, s);
+    const bool mx_wo = use_mx && project_mxfp8_output(layer, attn_out_, T, q, wo_product, wo_fp32,
+                                                    mx_input_, *mx_gemm_, s);
+    if (!mx_wo) {
+      if (fp8_dense_ && fp8_wo && T >= 64 && layer.wo.fp8()) {
+        pk::quantize_fp8_rows(attn_out_, q, T, q, xq_, x_scale_, s);
+        pk::fp8_dense_gemm(xq_, x_scale_, q, layer.wo.w.data, f32p(layer.wo.scale), q, wo_product, H, wo_fp32,
+                           T, H, q, s, fp8_sm_count_, fp8_lt_.get());
+      } else {
+        const __nv_bfloat16* wo = bf16_rows(layer.wo);
+        gemm_->run(attn_out_, q, wo, q, wo_product, H, wo_fp32, T, H, q, s);
+      }
     }
     if (tp_) reduce(2 * v, wo_out_);
     const MixWrite attn_write = post_conv_write(wo_out_, layer.attn_conv, st.conv_attn_at(v), y_);

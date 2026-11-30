@@ -20,6 +20,10 @@
 #include <tuple>
 #include <vector>
 
+namespace ingine::kernels::prefill { class Fp8LtGemm; }
+
+namespace ingine::kernels::bdraft { class MxGemm; }
+
 namespace ingine::model {
 
 struct BatchProfile;
@@ -150,7 +154,8 @@ class BatchDecoder {
       const std::int32_t* slots, const std::int64_t* pos, const float* temperature, std::uint64_t seed,
       const BatchRejectInputs* reject, const float* omegas, const std::span<const int>* finishing_rows);
   void run_body(int n, int T, int M, bool verify, std::uint64_t seed,
-                const kernels::batch::RejectSpec* reject, int prompt_heads);
+                const kernels::batch::RejectSpec* reject, int prompt_heads, bool prefill_tc, int tile,
+                bool use_mx, bool bucketed);
   void verify_rings(int n, const std::int32_t* commit);
   kernels::batch::ConvStates conv_states() const;  // slot 0's conv states and the slot strides
 
@@ -163,11 +168,16 @@ class BatchDecoder {
   const Ablation& abl_;
   BatchState& st_;
   int max_seqs_, max_m_;
+  int last_exec_rows_ = 0;    // stride of each per-visit convolution history
   int last_n_ = 0;            // the last step's sequences (rollback)
   bool last_ring_backup_ = false;
   bool last_verify_ = false;  // ... and whether it kept the conv history (some sequence had more than one row)
   cudaStream_t stream_;
   std::unique_ptr<kernels::batch::TunedGemm> gemm_;
+  std::unique_ptr<kernels::prefill::Fp8LtGemm> fp8_lt_;
+  std::unique_ptr<kernels::bdraft::MxGemm> mx_gemm_;
+  kernels::bdraft::Mx mx_input_{};
+  __nv_bfloat16* mx_projection_scratch_ = nullptr;
   std::vector<DeviceBuffer> storage_;
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
   DeviceBuffer attn_ws_;
@@ -186,7 +196,8 @@ class BatchDecoder {
   int graph_warmup_ = 1;
   int graph_max_seqs_ = 32;
   int graph_max_tokens_ = 256;
-  using GraphKey = std::tuple<int, int, int, bool, bool, int>;
+  int graph_bucket_ = 0;
+  using GraphKey = std::tuple<int, int, int, bool, bool, int, bool, int, bool, bool>;
   std::map<GraphKey, int> graph_seen_;
   std::map<GraphKey, DecodeGraphExecutable> graphs_;
   MappedHostBuffer pin_ring_backup_;

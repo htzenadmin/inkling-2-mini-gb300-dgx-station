@@ -19,7 +19,7 @@ namespace kb = kernels::batch;
 using Bf = __nv_bfloat16;
 constexpr int H = pk::kHidden, E = pk::kExperts, K = pk::kTopK, MaxT = 512;
 
-void run(int fmt, int inter, cudaStream_t s) {
+void run(int fmt, int inter, bool wave3, cudaStream_t s) {
   const std::size_t up = std::size_t(E) * 2 * inter * H, down = up / 2;
   const int bytes_divisor = fmt ? 1 : 2, block = fmt ? 32 : 16;
   DeviceArray<uint8_t> gu(up / bytes_divisor), dn(down / bytes_divisor), gs(up / block), ds(down / block);
@@ -83,7 +83,7 @@ void run(int fmt, int inter, cudaStream_t s) {
       v.resize(T * H / (inter == pk::kInter ? 2 : 1));
       return v;
     };
-    if (T == 65 || T == 186) {
+    if (wave3 && (T == 65 || T == 186)) {
       const int tt = kb::moe_tile_rows(T);
       auto chain = [&] {
         auto input_work = kb::native_input_work(fmt, T, work, act.get());
@@ -335,14 +335,17 @@ void encoded_down(int fmt, int inter, cudaStream_t stream) {
 }  // namespace
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
+  if (ingine::test::skip_without_gpu() || !pk::native_wgemm_available()) return ingine::test::kSkip;
+  const bool wave3 = kb::native_moe_supported();
   cudaStream_t s;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   for (int fmt : {0, 1})
     for (int inter : {1152, 576}) {
-      gate_up_fragments(fmt, inter, s);
-      encoded_down(fmt, inter, s);
-      run(fmt, inter, s);
+      if (wave3) {
+        gate_up_fragments(fmt, inter, s);
+        encoded_down(fmt, inter, s);
+      }
+      run(fmt, inter, wave3, s);
     }
   INGINE_TEST_CUDA(cudaStreamDestroy(s));
 }

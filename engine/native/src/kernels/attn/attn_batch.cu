@@ -50,6 +50,7 @@
 #include "kernels/attn/attn_batch.h"
 
 #include "kernels/attn/attn_impl.cuh"
+#include "kernels/common/device_info.h"
 #include "kernels/common/l2.cuh"
 
 #include "core/device.h"
@@ -72,15 +73,30 @@ constexpr int PSTR = D + 4;          // workspace partial row: o (D), then (max,
 constexpr int CNT = 16;              // workspace counters per sequence: [g] the head's splits, [HKV] its heads
 constexpr int SPLIT_KEYS = 256;      // fewest cached keys per split
 constexpr int MAX_SPLITS = 48;       // the merge's per-partial scratch fits the tile stages
-constexpr int BLOCKS_PER_SM = 4;     // resident blocks per SM (shared memory) = what the splits fill
+constexpr int BLOCKS_PER_SM = 4;     // resident blocks per SM on the 16-key path
+constexpr int MMA_KEYS = 16;        // keys consumed by one softmax update
+
+#ifdef INGINE_ATTN_228K
+constexpr bool kWideTiles = true;
+constexpr int kLongSplitKeys = 1536, kMinLongSplitKeys = 1024;
+constexpr int kMultiwaveSplits = 16, kMultiwaveBlocks = 4096;
+#else
+constexpr bool kWideTiles = false;
+#endif
+
+template <bool FULL, bool Q4, bool KV12>
+constexpr bool wide_tile = kWideTiles && FULL && !Q4 && !KV12;
+
+template <bool WIDE, bool F8>
+constexpr int resident_blocks = WIDE ? (F8 ? 2 : 3) : BLOCKS_PER_SM;
 
 // shared memory layout (bytes), per M and cache type
-template <int M, bool F8>
+template <int M, bool F8, bool WIDE>
 struct Lay {
     static constexpr int ROWS = GQA * M;
     static constexpr int MT = (ROWS + 15) / 16;  // 16-row mma tiles
-    static constexpr int KT = 16;                // keys per tile
-    static constexpr int NSTG = 2;               // tiles in the cp.async ring
+    static constexpr int KT = WIDE ? 64 : MMA_KEYS;                // keys per tile
+    static constexpr int NSTG = WIDE && F8 ? 3 : 2;               // tiles in the cp.async ring
     static constexpr int T16 = KT * 2 * D * 2;   // a 16-bit tile [KT][K | V][D]
     // BF16: the cp.async stages (V converted to fp16 in place); E4M3: the widened tile
     static constexpr int STG = 0;
@@ -94,8 +110,9 @@ struct Lay {
     static constexpr int BIAS = RELD + ROWS * DREL * 2;  // rel bf16 [ROWS][DREL]
     static constexpr int FLAG = BIAS + 16 * KT * 2;      // bias bf16 [16][KT] of a row tile
     static constexpr int BYTES = FLAG + 16;              // int: this block merges the head
-    // four blocks per SM: 100 KB of shared memory per SM, 1 KB of it reserved per block (sm_120)
-    static_assert(BYTES + 1024 <= 102400 / BLOCKS_PER_SM, "shared memory for four blocks per SM");
+    // Reserve the CUDA system allocation for every resident block.
+    static_assert(BYTES + 1024 <= (WIDE ? 228 * 1024 : 102400) / resident_blocks<WIDE, F8>,
+                  "shared memory for the expected resident blocks");
     // the merge's (max, sum) and weights per row and partial, and the merged (max, sum) per row
     static_assert(ROWS * MAX_SPLITS * 12 + ROWS * 8 + 8 <= KPS, "merge scratch fits the tile stages");
 };
@@ -151,7 +168,8 @@ __device__ __forceinline__ uint2 pack_ring8(uint4 bf) {
 }
 
 template <int HKV_L, int M, bool FULL, bool F8, bool RAG, bool Q4 = false, bool KV12 = false>
-__global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
+__global__ void __launch_bounds__(NT, (resident_blocks<wide_tile<FULL, Q4, KV12>, F8>))
+attn_batch_kernel(const Params p) {
     constexpr int HQ_L = HKV_L * GQA;
     constexpr int CONV_C_L = HKV_L * D;
     constexpr int OFF_GATE_L = HQ_L * D;
@@ -165,7 +183,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     static_assert(!F8 || !Q4);
     static_assert(!KV12 || (FULL && !F8 && !Q4));
     using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
-    using L = Lay<M, F8>;
+    using L = Lay<M, F8, wide_tile<FULL, Q4, KV12>>;
     constexpr int ROWS = L::ROWS, MT = L::MT, KT = L::KT, NSTG = L::NSTG;
     extern __shared__ __align__(16) unsigned char smem[];
     __nv_bfloat16* const stg = reinterpret_cast<__nv_bfloat16*>(smem + L::STG);
@@ -272,7 +290,12 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     if ((FULL || p.cap < WIN) && p0 + mb > p.cap) return;
     // cached keys: the linear cache up to p0; the ring's 1024 slots, or before it wraps slots 0..p0-1
     const int L_old = FULL ? p0 : min(p0, WIN);
-    const int per = (max(SPLIT_KEYS, (L_old + S - 1) / S) + KT - 1) / KT * KT;
+#ifdef INGINE_ATTN_228K
+    constexpr int min_split = FULL ? kMinLongSplitKeys : SPLIT_KEYS;
+#else
+    constexpr int min_split = SPLIT_KEYS;
+#endif
+    const int per = (max(min_split, (L_old + S - 1) / S) + KT - 1) / KT * KT;
     const int nact = L_old > 0 ? (L_old + per - 1) / per : 1;
     if (s >= nact) return;
     const int begin = s * per, end = min(L_old, begin + per), ntile = (end - begin + KT - 1) / KT;
@@ -286,9 +309,12 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     // (and the ring kpos of the keys it computes the bias of); always one group. The own keys' tile only with
     // `fresh_ok` (after the prologue's barrier); keys past mb are zero-filled.
     // This lane's 16-byte chunks c: K or V (ckv) of key ckey, column cch (BF16: 8 dims, E4M3: 16).
-    constexpr int NC = F8 ? 2 : 4, CE = 16 / sizeof(CT);
-    auto ckv = [](const int c) { return F8 ? c : c >> 1; };
-    auto ckey = [&](const int c) { return F8 ? lane >> 1 : (lane >> 2) + 8 * (c & 1); };
+    constexpr int NC16 = F8 ? 2 : 4, NC = NC16 * (KT / MMA_KEYS), CE = 16 / sizeof(CT);
+    auto ckv = [](const int c) { return F8 ? c % NC16 : (c % NC16) >> 1; };
+    auto ckey = [&](const int c) {
+        const int sub = c / NC16 * MMA_KEYS;
+        return sub + (F8 ? lane >> 1 : (lane >> 2) + 8 * (c & 1));
+    };
     const int cch = F8 ? 2 * warp + (lane & 1) : 4 * warp + (lane & 3);
     auto cdst = [&](const int c, const int st) {
         return reinterpret_cast<float*>(F8 ? raw + ((st * 2 + ckv(c)) * KT + ckey(c)) * D + cch * 16
@@ -356,20 +382,27 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     // tile also has keys near distance 1024 (read from global). Staged through registers, a tile ahead.
     float* const rw = reinterpret_cast<float*>(smem + L::RW);  // [WS][DREL]
     constexpr int WS = L::WS, NW = DREL * WS / 4;
-    auto wbase = [&](const int t) {
+    auto tile_has_bias = [&](const int t, const int sub = 0) {
+        if constexpr (!FULL) return true;
+        if (t >= ntile) return true;  // fresh tile (t == ntile): distances 0 .. mb - 1 < EXT
+        // A complete 16-key group outside EXT has identically zero relative bias.
+        return p0 - (begin + t * KT + sub + MMA_KEYS - 1) < EXT;
+    };
+    auto wbase = [&](const int t, const int sub = 0) {
         if (t >= ntile) return 0;
-        const int kb = begin + t * KT, e = FULL ? p0 - 1 - kb : (p0 - 1 - kb) & (WIN - 1);
+        const int kb = begin + t * KT + sub, e = FULL ? p0 - 1 - kb : (p0 - 1 - kb) & (WIN - 1);
         return ((e - 14) >> 2) * 4;
     };
-    auto win_load = [&](const int t) {
+    auto win_load = [&](const int t, const int sub = 0) {
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (tid < NW && t < nt) {
-            const int d = wbase(t) + 4 * (tid % (WS / 4));
+            const int d = wbase(t, sub) + 4 * (tid % (WS / 4));
             if (d >= 0 && d < EXT) v = __ldg(reinterpret_cast<const float4*>(p.rel_proj + (tid / (WS / 4)) * EXT + d));
         }
         return v;
     };
-    float4 rwv = win_load(0);
+    float4 rwv{};
+    if constexpr (KT == MMA_KEYS) rwv = win_load(0);
 
     // ---- q / rel post-processing (q warps) and, on split 0, the new keys / values (warps 0, 1)
     auto tau_of = [&](int t) {
@@ -579,7 +612,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     // warp % 2) to shared memory; after the barrier every warp adds the four partials in warp order (so all hold
     // the same S and row statistics) and runs the softmax and P V on its own dims.
     auto consume = [&](const __nv_bfloat16* tile, const int mt, const int st, const bool fresh, const int kb,
-                       const int wb) {
+                       const int wb, const bool has_bias) {
         float sp[2][4];
 #pragma unroll
         for (int n = 0; n < 2; ++n) sp[n][0] = sp[n][1] = sp[n][2] = sp[n][3] = 0.f;
@@ -592,7 +625,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
             mma_bf16(sp[0], qf[mt][kq], b0);
             mma_bf16(sp[1], qf[mt][kq], b1);
         }
-        {
+        if (KT == MMA_KEYS || has_bias) {
             const int lr = gid + 8 * (warp & 1), key0 = (warp >> 1) * 8 + 2 * t4;
             if (mt * 16 + lr < rb)
                 *reinterpret_cast<__nv_bfloat162*>(bias + lr * KT + key0) =
@@ -619,12 +652,17 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
             float mx = mrow[mt][h];
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
-                float2 bt = make_float2(-INFINITY, -INFINITY);
-                if (row < rb) bt = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + lr * KT + n * 8 + 2 * t4));
                 float& s0 = sa[n][2 * h];
                 float& s1 = sa[n][2 * h + 1];
-                s0 = bt.x == -INFINITY ? -INFINITY : fmaf(bt.x, LOG2E, s0 * QSCALE);
-                s1 = bt.y == -INFINITY ? -INFINITY : fmaf(bt.y, LOG2E, s1 * QSCALE);
+                if (KT == MMA_KEYS || has_bias) {
+                    float2 bt = make_float2(-INFINITY, -INFINITY);
+                    if (row < rb) bt = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + lr * KT + n * 8 + 2 * t4));
+                    s0 = bt.x == -INFINITY ? -INFINITY : fmaf(bt.x, LOG2E, s0 * QSCALE);
+                    s1 = bt.y == -INFINITY ? -INFINITY : fmaf(bt.y, LOG2E, s1 * QSCALE);
+                } else {
+                    s0 = row < rb ? s0 * QSCALE : -INFINITY;
+                    s1 = row < rb ? s1 * QSCALE : -INFINITY;
+                }
                 mx = fmaxf(mx, fmaxf(s0, s1));
             }
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -667,7 +705,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
     // ---- the block's tiles. A warp only touches its own dims of a stage (and its own kpos), so it waits for and
     // re-issues its own copies without the block; the barriers guard the S exchange and the bias.
     __syncthreads();  // every warp holds its q fragments: the q tile's memory takes the exchange and the window
-    win_store(rwv);
+    if constexpr (KT == MMA_KEYS) win_store(rwv);
     // one split: the output's sinks, in flight through the loop
     auto sink_of = [&](const int row) { return pj1(size_t(row / GQA) * R + OFF_SINK_L + g * GQA + row % GQA); };
     float sk[MT][2];
@@ -678,7 +716,7 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
             for (int h = 0; h < 2; ++h) sk[mt][h] = sink_of(min(mt * 16 + gid + 8 * h, rb - 1));
     for (int t = 0; t < nt; ++t) {
         const int st = t % NSTG;
-        rwv = win_load(t + 1);
+        if constexpr (KT == MMA_KEYS) rwv = win_load(t + 1);
         if constexpr (Q4) {
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
@@ -722,7 +760,8 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
             if constexpr (FULL) issue(t + NSTG, true);  // full layers have no position tags
         } else if constexpr (!Q4) {  // this thread's V chunks to fp16
 #pragma unroll
-            for (int c = 2; c < NC; ++c) {
+            for (int c = 0; c < NC; ++c) {
+                if (!ckv(c)) continue;
                 uint4* const q = reinterpret_cast<uint4*>(cdst(c, st));
                 const uint4 u = *q;
                 *q = make_uint4(bf16x2_to_half2(u.x), bf16x2_to_half2(u.y), bf16x2_to_half2(u.z), bf16x2_to_half2(u.w));
@@ -730,13 +769,34 @@ __global__ void __launch_bounds__(NT, 4) attn_batch_kernel(const Params p) {
         }
         __syncthreads();  // the warp's copies are visible to it; every warp is done with the previous exchange
         const __nv_bfloat16* const tile = stg + (F8 || Q4 ? 0 : st * (L::T16 / 2));
+        if constexpr (KT == MMA_KEYS) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            if (mt * 16 >= rb) break;
-            if (mt) __syncthreads();  // the exchange of row tile mt - 1 is read
-            consume(tile, mt, st, t == ntile, begin + t * KT, wbase(t));
+            for (int mt = 0; mt < MT; ++mt) {
+                if (mt * 16 >= rb) break;
+                if (mt) __syncthreads();  // the exchange of row tile mt - 1 is read
+                consume(tile, mt, st, t == ntile, begin + t * KT, wbase(t), true);
+            }
+            win_store(rwv);  // every warp is past its bias of tile t
+        } else {
+            // Keep the MMA and softmax update at 16 keys while staging 64 in the copy ring.
+            const int kb = begin + t * KT;
+            const int keys = t == ntile ? mb : min(KT, end - kb);
+            for (int sub = 0; sub < keys; sub += MMA_KEYS) {
+                if (sub) __syncthreads();  // drain the previous group's S exchange and bias
+                const bool has_bias = tile_has_bias(t, sub);
+                const int wb = wbase(t, sub);
+                if (has_bias) {
+                    win_store(win_load(t, sub));
+                    __syncthreads();
+                }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt * 16 >= rb) break;
+                    if (mt) __syncthreads();
+                    consume(tile + sub * 2 * D, mt, st, t == ntile, kb + sub, wb, has_bias);
+                }
+            }
         }
-        win_store(rwv);  // every warp is past its bias of tile t
         if constexpr (Q4) {
             __syncthreads();  // the single expanded tile can now be overwritten
         } else if constexpr (!F8 || !FULL) {
@@ -924,12 +984,25 @@ struct Kernel {
 
 template <int HKV_L, int M, bool FULL, bool F8, bool RAG, bool Q4 = false, bool KV12 = false>
 Kernel kernel_of() {
-    static const Kernel k = [] {
-        const KernelFn f = attn_batch_kernel<HKV_L, M, FULL, F8, RAG, Q4, KV12>;
-        CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<M, F8>::BYTES));
-        return Kernel{f, Lay<M, F8>::BYTES};
-    }();
-    return k;
+    constexpr bool wide = wide_tile<FULL, Q4, KV12>;
+    constexpr int bytes = Lay<M, F8, wide>::BYTES;
+    const KernelFn f = attn_batch_kernel<HKV_L, M, FULL, F8, RAG, Q4, KV12>;
+    if constexpr (wide) {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        static thread_local int configured_device = -1;
+        if (device != configured_device) {
+            CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            configured_device = device;
+        }
+        return Kernel{f, bytes};
+    } else {
+        static const Kernel k = [f] {
+            CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            return Kernel{f, bytes};
+        }();
+        return k;
+    }
 }
 
 template <int HKV_L, bool FULL, bool F8, bool RAG, bool Q4 = false, bool KV12 = false>
@@ -960,7 +1033,13 @@ Kernel select_hkv(int M, bool full, bool f8, bool q4, bool kv12, bool rag) {
     return f8 ? select_one<HKV_L, true, true>(M, rag) : select_one<HKV_L, true, false>(M, rag);
 }
 
+// splits per (sequence, KV head) without the cache-size cap: as many as keep every block resident at once
+Kernel select(int hkv, int M, bool full, bool f8, bool q4, bool kv12, bool rag) {
+    return hkv == 4 ? select_hkv<4>(M, full, f8, q4, kv12, rag) : select_hkv<8>(M, full, f8, q4, kv12, rag);
+}
+
 int sm_count() {
+    if constexpr (kWideTiles) return device_sm_count();
     static const int n = [] {
         int dev = 0, v = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
@@ -970,13 +1049,8 @@ int sm_count() {
     return n;
 }
 
-// splits per (sequence, KV head) without the cache-size cap: as many as keep every block resident at once
-Kernel select(int hkv, int M, bool full, bool f8, bool q4, bool kv12, bool rag) {
-    return hkv == 4 ? select_hkv<4>(M, full, f8, q4, kv12, rag) : select_hkv<8>(M, full, f8, q4, kv12, rag);
-}
-
-int max_splits(int batch, int hkv) {
-    return std::clamp(BLOCKS_PER_SM * sm_count() / (hkv * batch), 1, MAX_SPLITS);
+int max_splits(int batch, int hkv, int blocks_per_sm = BLOCKS_PER_SM) {
+    return std::clamp(blocks_per_sm * sm_count() / (hkv * batch), 1, MAX_SPLITS);
 }
 
 constexpr size_t round256(size_t n) { return (n + 255) / 256 * 256; }
@@ -985,16 +1059,30 @@ size_t ws_nkv_bytes(int M, int batch, int hkv) { return round256(size_t(batch) *
 size_t ws_part_bytes(int M, size_t units, int hkv) { return units * hkv * GQA * M * PSTR * 4; }  // units = batch x splits
 
 }  // namespace
-int batched_splits(int batch, std::int64_t cache_rows, int hkv) {
+int batched_splits(int batch, std::int64_t cache_rows, int hkv, bool full, bool fp8, bool wide) {
+#ifdef INGINE_ATTN_228K
+    if (!full) return 1;
+    const int resident = wide ? (fp8 ? 2 : 3) : BLOCKS_PER_SM;
+    const int one_wave = max_splits(batch, hkv, resident);
+    const int limit = std::clamp(kMultiwaveBlocks / (hkv * batch), 1, kMultiwaveSplits);
+    const auto useful = std::max<std::int64_t>(1, (cache_rows + kLongSplitKeys - 1) / kLongSplitKeys);
+    const auto cap = std::max<std::int64_t>(1, (cache_rows + kMinLongSplitKeys - 1) / kMinLongSplitKeys);
+    return int(std::min(cap, std::max<std::int64_t>(one_wave, std::min<std::int64_t>(limit, useful))));
+#else
     const std::int64_t cap = std::max<std::int64_t>(1, (cache_rows + SPLIT_KEYS - 1) / SPLIT_KEYS);
     return int(std::min<std::int64_t>(max_splits(batch, hkv), cap));
+#endif
 }
 
 std::size_t batched_workspace_bytes(int max_m, int max_batch, int hkv) {
     require(max_m >= 1 && max_m <= MAXM, "max_m must be in 1..8");
     require(max_batch >= 1 && max_batch <= 65535, "max_batch must be in 1..65535");
     require(hkv == 8 || hkv == 4, "hkv must be 8 or 4");
-    const size_t units = std::max<size_t>(size_t(BLOCKS_PER_SM) * sm_count() / hkv, max_batch);
+    size_t units = std::max<size_t>(size_t(BLOCKS_PER_SM) * sm_count() / hkv, max_batch);
+#ifdef INGINE_ATTN_228K
+    // Every dynamic batch up to max_batch fits: one wave or at most 4096 multiwave partial CTAs.
+    units = std::max(units, std::min(size_t(max_batch) * kMultiwaveSplits, size_t(kMultiwaveBlocks / hkv)));
+#endif
     return ws_counter_bytes(max_batch) + ws_nkv_bytes(max_m, max_batch, hkv) + ws_part_bytes(max_m, units, hkv);
 }
 
@@ -1002,7 +1090,8 @@ void attn_decode_batched(const DecodeArgs& a, cudaStream_t stream) {
     check_args(a);
     const bool full = a.window == 0;
     require(a.hkv == 8 || a.hkv == 4, "hkv must be 8 or 4");
-    const int M = a.M, S = batched_splits(a.batch, a.cache_rows, a.hkv);
+    const bool wide = kWideTiles && full && !a.cache_q4 && !a.cache_kv12;
+    const int M = a.M, S = batched_splits(a.batch, a.cache_rows, a.hkv, full, a.cache_fp8, wide);
     const size_t cb = ws_counter_bytes(a.batch), nb = ws_nkv_bytes(M, a.batch, a.hkv);
     const size_t pb = ws_part_bytes(M, size_t(a.batch) * S, a.hkv);
     const size_t end = a.workspace_size & ~size_t(63);

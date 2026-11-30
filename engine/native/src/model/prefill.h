@@ -15,7 +15,10 @@
 
 namespace ingine::kernels::prefill {
 class Gemm;
+class Fp8LtGemm;
 }
+
+namespace ingine::kernels::bdraft { class MxGemm; }
 
 namespace ingine::model {
 
@@ -64,6 +67,11 @@ class Prefiller {
   int max_chunk_;
   cudaStream_t stream_;
   std::unique_ptr<kernels::prefill::Gemm> gemm_;
+  std::unique_ptr<kernels::prefill::Fp8LtGemm> fp8_lt_;
+  std::unique_ptr<kernels::bdraft::MxGemm> mx_gemm_;
+  kernels::bdraft::Mx mx_input_{};
+  __nv_bfloat16* mx_projection_scratch_ = nullptr;
+  int fp8_sm_count_ = 48;
   std::vector<DeviceBuffer> storage_;
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
 

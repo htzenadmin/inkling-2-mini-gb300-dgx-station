@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace ingine::kernels::pico12 {
 struct Layout;
@@ -20,7 +21,13 @@ inline constexpr int kHeads = 24, kKvHeads = 8, kHeadDim = 128, kRel = 16, kRelE
 inline constexpr int kKvDim = kKvHeads * kHeadDim;  // 1024
 inline constexpr int kInter = 1152, kExperts = 128, kTopK = 8;
 inline constexpr int kAttnKeyTile = 64;    // keys per attention tile (tile bounds granularity)
-inline constexpr int kAttnMaxTiles = 144;  // explicit-position key tiles per call (ring + chunk up to 8192)
+// Explicit-position key tiles include the 1024-row ring and the prompt chunk.
+#ifdef INGINE_WGEMM_SM10X
+inline constexpr int kAttnMaxTiles = 272;
+#else
+inline constexpr int kAttnMaxTiles = 144;
+#endif
+inline constexpr int kMaxPrefillChunk = kAttnMaxTiles * kAttnKeyTile - kRelExtent;
 
 // ------------------------------------------------------------------------------------------------- GEMM
 
@@ -43,11 +50,35 @@ class Gemm {
 // Per-row dynamic FP8 E4M3 quantization (scale[m] = amax / 448) for native Blackwell FP8 dense projections.
 void quantize_fp8_rows(const __nv_bfloat16* x, int ldx, int M, int K, uint8_t* q, float* scale, cudaStream_t stream);
 
+// Optional cuBLASLt plans and scratch bound to a single owner's CUDA stream.
+class Fp8LtGemm {
+ public:
+  static constexpr std::size_t kWorkspaceBytes = 32u << 20;
+  static std::unique_ptr<Fp8LtGemm> create(cudaStream_t stream);
+  ~Fp8LtGemm();
+
+  bool run(const uint8_t* a, const float* a_scale, int lda,
+           const void* b, const float* b_scale, int ldb, void* c, int ldc, bool c_fp32,
+           int M, int N, int K, cudaStream_t stream);
+
+ private:
+  struct Impl;
+  explicit Fp8LtGemm(cudaStream_t stream);
+  std::unique_ptr<Impl> impl_;
+};
+
+#ifdef INGINE_WGEMM_SM10X
+// Same 1-pass NVFP4 quantizer as MoE, with a strided 2304-element input.
+void quantize_nvfp4_head_rows(const __nv_bfloat16* src, int lda, int rows, uint8_t* codes,
+                              uint8_t* scales, float* factors, cudaStream_t stream);
+#endif
+
 // Native Blackwell FP8 GEMM with fused OUTER_VEC_32F per-row scaling:
 // C[M, N] (row-major, ldc, bf16 or fp32) = (A_q[M, K] * a_scale[M]) . (B_q[N, K] * b_scale[N])^T.
 void fp8_dense_gemm(const uint8_t* A_q, const float* a_scale, int lda,
                     const void* B_q, const float* b_scale, int ldb,
-                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count = 48);
+                    void* C, int ldc, bool c_fp32, int M, int N, int K, cudaStream_t stream, int sm_count = 48,
+                    Fp8LtGemm* lt = nullptr);
 
 // ------------------------------------------------------------------------------------------- attention
 
@@ -193,6 +224,13 @@ void gate_fg_apply_bf16(const __nv_bfloat16* g16, const __nv_bfloat16* w_forget,
 
 // ------------------------------------------------------------------------------------------------- MoE
 
+enum class PrefillMmaMode { Auto, Native, Bf16, Nvfp4Only, Mxfp8Only };
+bool device_supports_sm120_wgemm();
+bool device_supports_tcgen05_wgemm();
+bool device_supports_native_wgemm();
+bool native_wgemm_available();
+PrefillMmaMode resolve_prefill_mma(bool force_native = false);
+
 struct MoeWork {
   int* counts = nullptr;      // [128] (zeroed by moe_topk's caller)
   int* tiles_n = nullptr;     // [1]
@@ -208,6 +246,7 @@ struct MoeWork {
   int* cursors = nullptr;     // optional [kExperts], parallel routing reservations
   int tile_rows = 0;          // per-call override; zero uses the Prefiller policy
   bool force_native = false;  // BatchDecoder has an independent, opt-in numerical policy
+  const int* live_rows = nullptr;  // device row count when the enclosing graph pads T
 };
 void quantize_moe_rows(const __nv_bfloat16* src, int rows, int width, int fmt, const MoeWork& work,
                        cudaStream_t stream);
@@ -219,6 +258,7 @@ bool moe_fused_combine_enabled(bool tp = true);
 // Native prefill tiles default to 128 rows. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);
 int moe_tile_rows(int T, int override_rows);
+int moe_batch_tc_tile_rows(int T, int override_rows);
 inline int moe_max_tiles(int T, int rows) { return (T * kTopK + rows - 1) / rows + kExperts; }
 inline int moe_max_tiles(int T) { return moe_max_tiles(T, moe_tile_rows(T)); }
 // tile-list capacity for every chunk size up to max_T
@@ -226,7 +266,8 @@ int moe_tiles_capacity(int max_T);
 
 // Router selection on FP32 logits [T, 128] (x . router^T): s = sigmoid, top-8 of s + bias (descending),
 // wts = 8 s / (sum s + 1e-20); counts[e] += hits.
-void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts, cudaStream_t stream);
+void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts,
+               cudaStream_t stream, const int* live_rows = nullptr);
 // Expert-sorted pair lists and moe_tile_rows(T)-pair tiles from idx and counts.
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream);
 
@@ -266,7 +307,8 @@ void moe_down_partial_combine(const MoeExperts& e, const __nv_bfloat16* act, int
 void moe_combine_partial(const float* down, const float* wts, int T, float* fp32, __nv_bfloat16* bf16,
                           cudaStream_t stream);
 // out[t] = bf16(sum over slots in order of down[t, slot] * wts[t, slot]), bf16 [T, H].
-void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream);
+void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out,
+                  cudaStream_t stream, const int* live_rows = nullptr);
 
 // ------------------------------------------------------------------------------------------------ misc
 

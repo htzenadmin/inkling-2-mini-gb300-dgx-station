@@ -23,6 +23,9 @@
 #include "kernels/common/kv12.cuh"
 #include "kernels/common/q4_g64.cuh"
 #include "kernels/prefill/prefill.h"
+#ifdef INGINE_WGEMM_SM10X
+#include "kernels/prefill/tcgen05.cuh"
+#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -998,9 +1001,15 @@ struct Fp8SmemLocal64Opt {
   alignas(16) uint16_t rel_bias[BR64][RelTiles64::Cols];
   alignas(16) uint16_t rel_weights[2][RelTiles64::MmaCols][kRel];
   // The union of all query windows spans at most kRelExtent + BR64 positions.
-  static_assert(kRelExtent + BR64 <= INT16_MAX && kAttnMaxTiles <= UINT8_MAX + 1);
+  static_assert(kRelExtent + BR64 <= INT16_MAX);
   int16_t kpos[2][BK64];
+#ifdef INGINE_WGEMM_SM10X
+  static_assert(kAttnMaxTiles <= UINT16_MAX + 1);
+  uint16_t list[kAttnMaxTiles];
+#else
+  static_assert(kAttnMaxTiles <= UINT8_MAX + 1);
   uint8_t list[kAttnMaxTiles];
+#endif
   int nlist;
 
   struct Slab {
@@ -1010,8 +1019,12 @@ struct Fp8SmemLocal64Opt {
   };
   __device__ Slab relative(int buf) { return {rel_bias, rel_weights[buf]}; }
 };
-// A 100 KiB carveout holds two CTAs including CUDA's 1 KiB reservation per block.
+// Include CUDA's 1 KiB reservation per resident block.
+#ifdef INGINE_WGEMM_SM10X
+static_assert(sizeof(Fp8SmemLocal64Opt) <= 228 * 1024 / 4 - 1024);
+#else
 static_assert(sizeof(Fp8SmemLocal64Opt) <= 50 * 1024 - 1024);
+#endif
 
 template <int KvHeads, bool LocalRel, bool Sliding, class Shared>
 __device__ __forceinline__ void attention_fp8_64_body(const AttnParams& p, Shared& s) {
@@ -1531,6 +1544,10 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
   if (lane == 0) bounds[tile] = make_int4(lo, hi, all_valid, valid > 0 ? 1 : 0);
 }
 
+#ifdef INGINE_WGEMM_SM10X
+#include "attention_sm103.cuh"
+#endif
+
 int fp8_attention_mode() {
   const char* env = std::getenv("INGINE_PREFILL_FP8_ATTN");
   return (!env || !*env) ? 2 : std::atoi(env);
@@ -1571,6 +1588,18 @@ void attention(const AttnParams& p, cudaStream_t stream) {
   if (p.kv_q4 && (p.kv_fp8 || expl || local || p.window != 0 || !p.k_scale || !p.v_scale))
     throw std::invalid_argument("prefill attention: Q4 needs implicit full-attention K/V scales");
   auto dispatch = [&]<int KvHeads>() {
+#ifdef INGINE_WGEMM_SM10X
+    // The native path uses the FP8/BR64 contract, including 64-key P normalization.
+    const int tc05 = tc05_attention_mode();
+    const bool tc05_ok = tc05 == 1 ? (full_fp8_64 || (local && sliding))
+                                   : (tc05 == 2 && full_fp8_64 && !sliding && p.L >= 16384);
+    if (p.kv_fp8 && fp8_mma == 2 && tc05_ok) {
+      if (sliding) launch_tc05_attention<KvHeads, true, true>(p, stream);
+      else if (local) launch_tc05_attention<KvHeads, true, false>(p, stream);
+      else launch_tc05_attention<KvHeads, false, false>(p, stream);
+      return;
+    }
+#endif
     if (p.kv_kv12) {
       launch<false, false, KvHeads, false, false, false, true>(p, stream);
     } else if (p.kv_q4) {

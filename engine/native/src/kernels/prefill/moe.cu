@@ -1,5 +1,6 @@
 // Prefill MoE routing (model._moe / _moe_grouped for T tokens): router selection, expert-sorted pair lists and
 // tiles, and the deterministic combine. The grouped expert GEMMs are in wgemm.cu.
+#include "kernels/common/device_info.h"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
@@ -7,15 +8,18 @@
 #include <stdexcept>
 #include <cmath>
 #include <cstdlib>
-#include <string>
 
 namespace ingine::kernels::prefill {
 namespace {
 
 // Warp per token: sigmoid scores, 8 rounds of arg-max over s + bias (lowest expert on ties).
 __global__ void topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T,
-                            int* __restrict__ idx, float* __restrict__ wts, int* __restrict__ counts) {
+                            int* __restrict__ idx, float* __restrict__ wts, int* __restrict__ counts,
+                            const int* live_rows) {
   const int t = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+#ifdef INGINE_WGEMM_SM10X
+  if (live_rows) T = *live_rows;
+#endif
   if (t >= T) return;
   float sc[4], key[4];
 #pragma unroll
@@ -64,6 +68,9 @@ __global__ void topk_kernel(const float* __restrict__ logits, const float* __res
 __global__ void route_layout_kernel(const int* idx, int T, int TR, MoeWork w) {
   __shared__ int offsets[kExperts], first_tile[kExperts];
   const int e = threadIdx.x;
+#ifdef INGINE_WGEMM_SM10X
+  if (w.live_rows) T = *w.live_rows;
+#endif
   if (e == 0) {
     int rows = 0, tiles = 0;
     for (int i = 0; i < kExperts; ++i) {
@@ -99,6 +106,9 @@ __global__ void route_scatter_kernel(const int* idx, int T, MoeWork w) {
   if (tid < kExperts) bins[tid] = 0;
   __syncthreads();
   int experts[items], ranks[items];
+#ifdef INGINE_WGEMM_SM10X
+  if (w.live_rows) T = *w.live_rows;
+#endif
   const int size = T * kTopK;
   const int begin = blockIdx.x * blockDim.x * items + tid;
 #pragma unroll
@@ -125,8 +135,14 @@ __global__ void route_scatter_kernel(const int* idx, int T, MoeWork w) {
 
 // out[t] = bf16(sum_slot down[t, slot] * wts[t, slot]), 4 channels per thread.
 __global__ void __launch_bounds__(kHidden / 4) combine_kernel(const uint2* __restrict__ down, const float* __restrict__ wts,
-                                                            uint2* __restrict__ out) {
+                                                            uint2* __restrict__ out, const int* live_rows) {
   const int t = blockIdx.x, c = threadIdx.x;
+#ifdef INGINE_WGEMM_SM10X
+  if (live_rows && t >= *live_rows) {
+    out[size_t(t) * (kHidden / 4) + c] = make_uint2(0, 0);
+    return;
+  }
+#endif
   float acc[4];
 #pragma unroll
   for (int k = 0; k < kTopK; ++k) {
@@ -161,18 +177,26 @@ __global__ void __launch_bounds__(kHidden / 4) combine_partial_kernel(const floa
 
 }  // namespace
 
+bool device_supports_sm120_wgemm() { return current_device_info().cc >= 120; }
+
+bool device_supports_tcgen05_wgemm() {
+  const int cc = current_device_info().cc;
+  return cc == 100 || cc == 103;
+}
+
+bool device_supports_native_wgemm() {
+  const int cc = current_device_info().cc;
+  return cc >= 120 || cc == 100 || cc == 103;
+}
+
 int moe_tile_rows(int T) {
   static const int forced = [] {
     const char* e = std::getenv("INGINE_MOE_TILE_ROWS");
     const int v = e ? std::atoi(e) : 0;
     return v == 32 || v == 128 || v == 256 ? v : 0;
   }();
-  static const bool bf16 = [] {
-    const char* e = std::getenv("INGINE_PREFILL_MMA");
-    return e && std::string(e) == "bf16";
-  }();
   if (forced) return forced;
-  if (bf16) return T <= 512 ? 32 : 128;
+  if (resolve_prefill_mma() == PrefillMmaMode::Bf16) return T <= 512 ? 32 : 128;
   // Keep TR=128 default (TM=128xTN=128 beats TM=256xTN=64 by +10-13% on GB10 across T=2K..8K); TR=256 stays opt-in.
   return 128;
 }
@@ -180,7 +204,14 @@ int moe_tile_rows(int T) {
 int moe_tile_rows(int T, int override_rows) {
   if (!override_rows) return moe_tile_rows(T);
   if (override_rows == 32 || override_rows == 128 || override_rows == 256) return override_rows;
+  if ((override_rows == 16 || override_rows == 64) && device_supports_tcgen05_wgemm()) return override_rows;
   throw std::invalid_argument("unsupported grouped MoE tile height");
+}
+
+int moe_batch_tc_tile_rows(int T, int override_rows) {
+  if (override_rows) return override_rows;
+  if (!device_supports_tcgen05_wgemm()) return T <= 512 ? 32 : 128;
+  return T <= 64 ? 16 : T <= 256 ? 32 : T <= 512 ? 64 : 128;
 }
 
 // The maximum can occur immediately before either change in default tile height.
@@ -188,8 +219,9 @@ int moe_tiles_capacity(int max_T) {
   return std::max({moe_max_tiles(std::min(max_T, 512)), moe_max_tiles(std::min(max_T, 2047)), moe_max_tiles(max_T)});
 }
 
-void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts, cudaStream_t stream) {
-  topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts, counts);
+void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts,
+               cudaStream_t stream, const int* live_rows) {
+  topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts, counts, live_rows);
 }
 
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream) {
@@ -199,9 +231,10 @@ void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream) {
     route_scatter_kernel<<<(T * kTopK + chunk - 1) / chunk, block, 0, stream>>>(idx, T, w);
 }
 
-void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream) {
+void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out,
+                  cudaStream_t stream, const int* live_rows) {
   combine_kernel<<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts,
-                                                reinterpret_cast<uint2*>(out));
+                                                reinterpret_cast<uint2*>(out), live_rows);
 }
 
 void moe_combine_partial(const float* down, const float* wts, int T, float* fp32, __nv_bfloat16* bf16,
