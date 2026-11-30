@@ -107,7 +107,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   }
   gin_ = rel_;
   gpre_ = fpre_ + C * H;
-  wscratch_ = (w.dense_fp8 || w.dense_pico12) ? bf16(std::size_t(layout_.projection_rows(true)) * H) : nullptr;
+  wscratch_ = ((w.dense_fp8 && !w.dual_dense) || w.dense_pico12) ? bf16(std::size_t(layout_.projection_rows(true)) * H) : nullptr;
   const char* fp8_env = std::getenv("INGINE_PREFILL_FP8_DENSE");
   fp8_dense_ = w.dense_fp8 && (fp8_env && *fp8_env ? std::strtol(fp8_env, nullptr, 10) != 0 : !pk::device_supports_tcgen05_wgemm());
   if (fp8_dense_) {
@@ -279,7 +279,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
   };
   // GEMM consumes BF16 rows. Recover packed weights into per-visit scratch.
-  auto bf16_rows = [&](const Dense& d) -> const __nv_bfloat16* {
+  auto bf16_rows = [&](const Dense& d, const Tensor& original) -> const __nv_bfloat16* {
+    if (original.data) return bf16p(original);
     if (d.is_pico12) {
       dense::unpack_pico12_rows(d.matrix(), d.rows(), wscratch_, s);
     } else if (d.fp8()) {
@@ -498,7 +499,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         }
       }
     } else {
-      const __nv_bfloat16* wp = bf16_rows(layer.wproj);
+      const __nv_bfloat16* wp = bf16_rows(layer.wproj, layer.wproj_bf16);
       if (single) {
         gemm_->run(xin_, H, wp, H, proj_, R, false, T, R, H, s);
       } else {
@@ -601,7 +602,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         pk::fp8_dense_gemm(xq_, x_scale_, q, layer.wo.w.data, f32p(layer.wo.scale), q, wo_product, H, wo_fp32,
                            T, H, q, s, fp8_sm_count_, fp8_lt_.get());
       } else {
-        const __nv_bfloat16* wo = bf16_rows(layer.wo);
+        const __nv_bfloat16* wo = bf16_rows(layer.wo, layer.wo_bf16);
         gemm_->run(attn_out_, q, wo, q, wo_product, H, wo_fp32, T, H, q, s);
       }
     }

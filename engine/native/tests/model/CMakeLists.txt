@@ -50,6 +50,9 @@ add_test(NAME model_loopcd_real COMMAND model_loopcd --real-model)
 set_tests_properties(model_loopcd_real PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 
 ingine_add_test(NAME model_batch_admission SOURCES test_batch_admission.cpp LIBS ingine_model GPU MODEL TIMEOUT 900)
+add_test(NAME model_batch_dual_dense COMMAND model_batch_admission --dual-dense)
+set_tests_properties(model_batch_dual_dense PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu
+  SKIP_RETURN_CODE 77 TIMEOUT 900)
 add_test(NAME model_batch_graph_bucket COMMAND model_batch_admission --bucket)
 set_tests_properties(model_batch_graph_bucket PROPERTIES LABELS "gpu;model" RESOURCE_LOCK gpu
   SKIP_RETURN_CODE 77 TIMEOUT 900)

@@ -88,6 +88,8 @@ int main() {
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   for (int hkv : {8, 4}) {
     check_case(false, false, 128, 0, hkv, stream);
+    // Even the earliest query can use complete distant 128-key tiles.
+    check_case(false, false, 128, 2048, hkv, stream);
     check_case(false, true, 512, 2048, hkv, stream);
     check_case(false, true, 4096, 16384, hkv, stream);
     check_case(true, true, 128, 0, hkv, stream);

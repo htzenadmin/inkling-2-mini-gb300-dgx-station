@@ -188,6 +188,21 @@ bool mxfp8_dense_requested(bool dense_pico12) {
 #endif
 }
 
+bool dual_dense_requested(bool dense_fp8, bool dense_pico12) {
+#ifdef INGINE_WGEMM_SM10X
+  if (!dense_fp8 || dense_pico12 || !kernels::prefill::device_supports_tcgen05_wgemm()) return false;
+  const char* env = std::getenv("INGINE_SM103_DUAL_DENSE");
+  const std::string_view mode = env ? env : "";
+  if (mode == "0") return false;
+  if (mode.empty() || mode == "auto" || mode == "1") return true;
+  throw std::invalid_argument("INGINE_SM103_DUAL_DENSE must be auto, 0 or 1");
+#else
+  (void)dense_fp8;
+  (void)dense_pico12;
+  return false;
+#endif
+}
+
 kernels::bdraft::Mx pack_mx(Loader& ld, const __nv_bfloat16* src, int rows, int cols) {
   kernels::bdraft::Mx result{static_cast<uint8_t*>(ld.alloc(std::size_t(rows) * cols)),
                              static_cast<uint8_t*>(ld.alloc(kernels::bdraft::mx_sf_bytes(rows, cols)))};
@@ -236,7 +251,7 @@ void copy_columns(Loader& ld, void* dst, int dst_cols, const void* src, int src_
 }
 
 Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const TpLayout& tp, bool dense_pico12,
-                      bool dense_mxfp8 = false) {
+                      bool dense_mxfp8 = false, bool dual_dense = false) {
   const SafetensorsModel& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   Layer layer;
@@ -292,7 +307,8 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
     }
     layer.wo = to_pico12(ld, wo.data(), H, tp.q_dim_local);
   } else {
-    void* d = dense_fp8 ? (proj_tmp = DeviceBuffer(std::size_t(R) * H * 2)).p : ld.alloc(std::size_t(R) * H * 2);
+    void* d = dense_fp8 && !dual_dense ? (proj_tmp = DeviceBuffer(std::size_t(R) * H * 2)).p
+                                      : ld.alloc(std::size_t(R) * H * 2);
     for (int s = 0; s < num_segs(layer.full); ++s) {
       const std::string name = p + seg_names[s];
       bf16_matrix(name, SEG_ROWS[s], H);
@@ -300,7 +316,8 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
                tp.segment_rows(s), tp.tp_rank * tp.segment_rows(s));
     }
     wproj_bf16 = rm(d, DType::BF16, {R, H});
-    void* o = dense_fp8 || sharded ? (wo_tmp = DeviceBuffer(std::size_t(H) * 3072 * 2)).p : ld.alloc(std::size_t(H) * 3072 * 2);
+    void* o = (dense_fp8 && !dual_dense) || sharded ? (wo_tmp = DeviceBuffer(std::size_t(H) * 3072 * 2)).p
+                                                   : ld.alloc(std::size_t(H) * 3072 * 2);
     ld.queue(wo_name, o, H, 0);
     wo_bf16 = rm(o, DType::BF16, {H, HEADS * HEAD_DIM});
   }
@@ -472,6 +489,17 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
                    tp.q_dim_local, H, element_size);
       layer.wo.w = rm(local, layer.wo.w.dtype, {H, tp.q_dim_local});
     }
+    if (dual_dense) {
+      layer.wproj_bf16 = wproj_bf16;
+      if (sharded) {
+        void* local = ld.alloc(std::size_t(H) * tp.q_dim_local * sizeof(__nv_bfloat16));
+        copy_columns(ld, local, tp.q_dim_local, wo_bf16.data, HEADS * HEAD_DIM,
+                     tp.tp_rank * tp.q_dim_local, tp.q_dim_local, H, sizeof(__nv_bfloat16));
+        layer.wo_bf16 = rm(local, DType::BF16, {H, tp.q_dim_local});
+      } else {
+        layer.wo_bf16 = wo_bf16;
+      }
+    }
     if (dense_mxfp8) {
       const int cuts[] = {0, tp.weight_offset(SEG_K), tp.weight_offset(SEG_V),
                           tp.weight_offset(SEG_K_DYN), tp.weight_offset(SEG_V_DYN), R};
@@ -489,7 +517,7 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
         const int tail = part.rows - part.packed_rows;
         if (tail) {
           part.tail = start + std::size_t(part.packed_rows) * H;
-          if (dense_fp8) {
+          if (dense_fp8 && !dual_dense) {
             const auto bytes = std::size_t(tail) * H * sizeof(*part.tail);
             void* dst = ld.alloc(bytes);
             CUDA_CHECK(cudaMemcpyAsync(dst, part.tail, bytes, cudaMemcpyDeviceToDevice, ld.stream()));
@@ -498,7 +526,9 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
         }
       }
       const auto* wo = dense_fp8 ? ptr<const __nv_bfloat16>(wo_bf16) : ptr<const __nv_bfloat16>(layer.wo.w);
-      if (dense_fp8 && sharded) {
+      if (dual_dense) {
+        wo = ptr<const __nv_bfloat16>(layer.wo_bf16);
+      } else if (dense_fp8 && sharded) {
         wo_mx_input = DeviceBuffer(std::size_t(H) * tp.q_dim_local * sizeof(*wo));
         copy_columns(ld, wo_mx_input.p, tp.q_dim_local, wo, HEADS * HEAD_DIM,
                      tp.tp_rank * tp.q_dim_local, tp.q_dim_local, H, sizeof(*wo));
@@ -607,12 +637,14 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   w.dense_fp8 = dense_fp8;
   w.dense_pico12 = dense_pico12;
   w.dense_mxfp8 = mxfp8_dense_requested(dense_pico12);
+  w.dual_dense = dual_dense_requested(dense_fp8, dense_pico12);
   w.expert_formats = expert_formats(model_dir);
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
   for (int l = 0; l < LAYERS; ++l)
-    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, tp, dense_pico12, w.dense_mxfp8));
+    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, tp, dense_pico12,
+                                       w.dense_mxfp8, w.dual_dense));
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]
@@ -648,7 +680,8 @@ Layer load_layer(const fs::path& model_dir, int l, bool dense_fp8, cudaStream_t 
   const SafetensorsModel m(model_dir);
   DeviceUploader up;
   Loader ld(m, up, stream, storage);
-  Layer layer = load_layer_into(ld, l, expert_formats(model_dir)[l], dense_fp8, tp, false);
+  Layer layer = load_layer_into(ld, l, expert_formats(model_dir)[l], dense_fp8, tp, false,
+                               false, dual_dense_requested(dense_fp8, false));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   return layer;
 }

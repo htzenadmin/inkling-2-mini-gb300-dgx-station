@@ -38,6 +38,51 @@ __device__ __forceinline__ void tc05_attention_fence() {
   __syncthreads();
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 }
+__device__ __forceinline__ void tc05_rescale_output(uint32_t out, float alpha) {
+  if (!__any_sync(0xffffffffu, alpha != 1.f)) return;
+#pragma unroll 1
+  for (int c = 0; c < D; c += 8) {
+    __syncwarp();
+    uint32_t v[8];
+    tcgen05::load_acc(out + c, v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = __float_as_uint(__uint_as_float(v[i]) * alpha);
+    tc05_store8(out + c, v);
+  }
+}
+
+// Each 32-score batch is read before P reuses eight of the retired columns.
+// NP=128 uses the first 32 score columns for all packed probabilities.
+template <int NP, bool RawScores>
+__device__ __forceinline__ void tc05_pack_probabilities(uint32_t dst, uint32_t src, float log2_scale,
+                                                         float ref, float (&sum)[4]) {
+  constexpr float p_scale = 448.f;
+#pragma unroll 1
+  for (int c = 0; c < NP; c += 32) {
+    uint32_t packed[8];
+#pragma unroll
+    for (int g8 = 0; g8 < 32; g8 += 8) {
+      __syncwarp();
+      uint32_t v[8];
+      tcgen05::load_acc(src + c + g8, v);
+      float pv[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float value = __uint_as_float(v[i]);
+        const float x = RawScores ? value * log2_scale : value;
+        pv[i] = exp2f(x - ref);
+        sum[i / 2] += pv[i];
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int i = j * 4;
+        packed[g8 / 4 + j] = cvt_e4m3_x4(pv[i] * p_scale, pv[i + 1] * p_scale,
+                                         pv[i + 2] * p_scale, pv[i + 3] * p_scale);
+      }
+    }
+    tc05_store8(dst + c / 4, packed);
+  }
+}
 #endif
 
 template <bool Sliding>
@@ -66,7 +111,7 @@ __global__ void __launch_bounds__(128, 2) attn_fp8_sm103_kernel(const AttnParams
   constexpr unsigned cols = 256;
   constexpr uint32_t qk_desc = Sliding ? 0x08100010u : 0x08200010u;
   constexpr uint32_t pv_desc = 0x08210010u;
-  constexpr float p_scale = 448.f, p_unscale = 1.f / p_scale;
+  constexpr float p_unscale = 1.f / 448.f;
   extern __shared__ __align__(1024) unsigned char tc05_attn_smem[];
   auto& s = *reinterpret_cast<S*>(tc05_attn_smem);
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = blockIdx.y;
@@ -164,9 +209,42 @@ __global__ void __launch_bounds__(128, 2) attn_fp8_sm103_kernel(const AttnParams
     if (tile + 1 < tiles) fill(tile + 1);
     wait();
 
-    // Keep the existing 64-key softmax normalization points for FP8 P.
-    // Full attention computes both halves of QK together, then updates O twice.
     const int k0 = key_start(tile);
+    if constexpr (!Sliding) {
+      // A complete distant tile has neither position masks nor relative bias.
+      if (k0 + Keys <= p.L && qmin - (k0 + Keys - 1) >= kRelExtent) {
+        float next_max = row_max;
+#pragma unroll 1
+        for (int c = 0; c < Keys; c += 8) {
+          __syncwarp();
+          uint32_t v[8];
+          tcgen05::load_acc(scores + warp_row + c, v);
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            next_max = fmaxf(next_max, __uint_as_float(v[i]) * qscale_log2);
+        }
+        const float ref = next_max == -INFINITY ? 0.f : next_max;
+        const float alpha = next_max > row_max ? exp2f(row_max - ref) : 1.f;
+        row_max = next_max;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sum[i] *= alpha;
+        if (have_o) tc05_rescale_output(o + warp_row, alpha);
+        tc05_pack_probabilities<Keys, true>(scores + warp_row, scores + warp_row, qscale_log2, ref, sum);
+        tc05_attention_fence();
+        if (tid == 0) {
+#pragma unroll
+          for (int k = 0; k < Keys; k += 32)
+            tc05_attention_mma<true>(o, scores + k / 4, tc05_attention_desc(kv.v + k * D),
+                                      pv_desc, have_o || k != 0);
+          commit();
+        }
+        wait();
+        have_o = true;
+        continue;
+      }
+    }
+
+    // A masked, biased or partially distant tile retains the 64-key updates.
     for (int sub = 0; sub < Keys && k0 + sub < p.L && (Sliding || k0 + sub <= qmax); sub += BK) {
       const int begin = k0 + sub;
       int kmin = begin, kmax = min(begin + BK, p.L) - 1;
@@ -236,42 +314,11 @@ __global__ void __launch_bounds__(128, 2) attn_fp8_sm103_kernel(const AttnParams
       row_max = next_max;
 #pragma unroll
       for (int i = 0; i < 4; ++i) sum[i] *= alpha;
-      // The warp issues converged loads and stores, including lanes whose scale is one.
-      if (have_o && __any_sync(0xffffffffu, alpha != 1.f)) {
-        for (int c = 0; c < D; c += 8) {
-          __syncwarp();
-          uint32_t v[8];
-          const uint32_t addr = o + warp_row + c;
-          tcgen05::load_acc(addr, v);
-#pragma unroll
-          for (int i = 0; i < 8; ++i) v[i] = __float_as_uint(__uint_as_float(v[i]) * alpha);
-          tc05_store8(addr, v);
-        }
-      }
-
-      for (int c = 0; c < BK; c += 32) {
-        uint32_t packed[8];
-#pragma unroll
-        for (int g8 = 0; g8 < 32; g8 += 8) {
-          __syncwarp();
-          uint32_t v[8];
-          tcgen05::load_acc(scores + warp_row + sub + c + g8, v);
-          float pv[8];
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const float x = far ? __uint_as_float(v[i]) * qscale_log2 : __uint_as_float(v[i]);
-            pv[i] = exp2f(x - ref);
-            sum[i / 2] += pv[i];
-          }
-#pragma unroll
-          for (int j = 0; j < 2; ++j) {
-            const int i = j * 4;
-            packed[g8 / 4 + j] = cvt_e4m3_x4(pv[i] * p_scale, pv[i + 1] * p_scale,
-                                                pv[i + 2] * p_scale, pv[i + 3] * p_scale);
-          }
-        }
-        tc05_store8(scores + warp_row + c / 4, packed);
-      }
+      if (have_o) tc05_rescale_output(o + warp_row, alpha);
+      if (far)
+        tc05_pack_probabilities<BK, true>(scores + warp_row, scores + warp_row + sub, qscale_log2, ref, sum);
+      else
+        tc05_pack_probabilities<BK, false>(scores + warp_row, scores + warp_row + sub, qscale_log2, ref, sum);
       tc05_attention_fence();
       if (tid == 0) {
 #pragma unroll

@@ -223,6 +223,7 @@ struct Layer {
   Dense wproj;
   Dense wq, wgate, wr, wsink, wk, wv, wk_dyn, wv_dyn;
   Dense wo;  // [H, 3072]
+  Tensor wproj_bf16{}, wo_bf16{};  // Optional original weights for batch and prefill.
   std::array<MxProjectionRange, 5> wproj_mx{};
   kernels::bdraft::Mx wo_mx;
 
@@ -272,6 +273,7 @@ struct Weights {
   bool dense_fp8 = false;     // wproj (+ views) and wo use FP8 rows
   bool dense_pico12 = false;  // wproj and wo use PICO12
   bool dense_mxfp8 = false;
+  bool dual_dense = false;
 
   std::vector<DeviceBuffer> storage;  // device allocations behind the views
 };

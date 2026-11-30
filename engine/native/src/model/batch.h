@@ -181,6 +181,7 @@ class BatchDecoder {
   std::vector<DeviceBuffer> storage_;
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
   DeviceBuffer attn_ws_;
+  std::size_t head_workspace_bytes_ = 0;
   bool use_nvfp4_head_ = false;
   bool batch_fp8_dense_ = false;
   bool batch_pico12_gemm_ = false;

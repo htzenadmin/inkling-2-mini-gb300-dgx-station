@@ -283,6 +283,7 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
   std::size_t partials_count = 0;
   if (use_nvfp4_head_) {
     partials_count = kb::head_partials_nvfp4(int(N), w.unembed_nvfp4.rows);
+    head_workspace_bytes_ = kb::head_sample_nvfp4_workspace_bytes(int(N), w.unembed_nvfp4.rows);
   } else if (head_w.fp8()) {
     logits_ = f32(N * LD_V);
   } else {
@@ -292,7 +293,9 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
     if (!logits_) logits_ = f32(N * LD_V);
     ref_logits_ = f32(N * LD_V);
   }
-  if (partials_count) head_partials_ = static_cast<int2*>(alloc(partials_count * sizeof(int2)));
+  if (partials_count)
+    head_partials_ = static_cast<int2*>(alloc(head_workspace_bytes_ ? head_workspace_bytes_ :
+                                               partials_count * sizeof(int2)));
   const char* reject_env = std::getenv("INGINE_BATCH_REJECTION_SAMPLE");
   reject_enabled_ = !uses_ref_coda && max_m > 1 && partials_count > 0 &&
                     (!reject_env || !*reject_env || std::strtol(reject_env, nullptr, 10) != 0);
@@ -344,7 +347,7 @@ BatchDecoder::BatchDecoder(const Weights& w, const Ablation& abl, BatchState& st
   pin_seed_ = MappedHostBuffer(sizeof(std::uint64_t));
   pin_sampled_ = MappedHostBuffer(N * sizeof(std::int32_t));
   // Recover BF16 weights per visit when using the unpacking/dequantization path.
-  wscratch_ = ((w.dense_pico12 && !batch_pico12_gemm_) || (w.dense_fp8 && !batch_fp8_dense_))
+  wscratch_ = ((w.dense_pico12 && !batch_pico12_gemm_) || (w.dense_fp8 && !batch_fp8_dense_ && !w.dual_dense))
                   ? bf16(std::size_t(layout_.projection_rows(true)) * H)
                   : nullptr;
   if (max_m > 1) {
@@ -515,7 +518,7 @@ std::span<const std::int32_t> BatchDecoder::enqueue(int n, const std::int32_t* m
                          n <= graph_max_seqs_ && T <= graph_max_tokens_;
   // TP collectives and route telemetry have their own exact-row contracts.
   const bool bucketed = can_graph && graph_bucket_ > 1 && n >= 16 && !finishing && !tp_ &&
-                        !route_profile_.data() && !st_.loopcd.uses_ref_coda();
+                        !route_profile_.data() && !st_.loopcd.uses_ref_coda() && (!use_nvfp4_head_ || T > 16);
   const int exec_rows = bucketed
       ? std::min({graph_max_tokens_, max_seqs_ * max_m_, (T + graph_bucket_ - 1) / graph_bucket_ * graph_bucket_})
       : T;
@@ -724,7 +727,8 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     dense::mix(p, false, s);
   };
   // GEMM consumes BF16 rows. Recover packed weights into per-visit scratch.
-  auto bf16_rows = [&](const Dense& d) -> const __nv_bfloat16* {
+  auto bf16_rows = [&](const Dense& d, const Tensor& original) -> const __nv_bfloat16* {
+    if (original.data) return bf16p(original);
     if (d.is_pico12) {
       dense::unpack_pico12_rows(d.matrix(), d.rows(), wscratch_, s);
     } else if (d.fp8()) {
@@ -781,7 +785,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
       auto* out = reference ? ref_logits_ : logits_;
       if (use_nvfp4_head_) {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, out, LD_V,
-                              head_partials_, sampled_, s, nullptr, d_seed_, nullptr, nullptr, rng_rows, T);
+                              head_partials_, sampled_, s, nullptr, d_seed_, nullptr, nullptr, rng_rows, T, head_workspace_bytes_);
       } else if (head_w.fp8()) {
         for (int r = 0; r < head_rows; ++r)
           pk::head_logits(xf + std::size_t(r) * H, head_w.w.data, f32p(head_w.scale), UNPADDED_VOCAB,
@@ -796,7 +800,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     if (tp_ && reject) {
       if (use_nvfp4_head_) {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, nullptr, 0,
-                              head_partials_, nullptr, s, nullptr, d_seed_, reject, local_reject_);
+                              head_partials_, nullptr, s, nullptr, d_seed_, reject, local_reject_, nullptr, T, head_workspace_bytes_);
       } else {
         const int n_local = layout_.v_end - layout_.v_begin;
         kb::head_sample(xf, H, head_w.w.data, H, head_rows, n_local, H, temps_, seed, nullptr, 0,
@@ -809,12 +813,12 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
     } else if (use_nvfp4_head_) {
       if (tp_) {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, nullptr, 0,
-                              head_partials_, nullptr, s, local_cand_, d_seed_, nullptr, nullptr, rng_rows, T);
+                              head_partials_, nullptr, s, local_cand_, d_seed_, nullptr, nullptr, rng_rows, T, head_workspace_bytes_);
         tp_->exchange_draft_head(local_cand_, std::size_t(head_rows) * sizeof(kernels::head::Candidate), gathered_cand_, s);
         tp_merge_candidates(gathered_cand_, sampled_, head_rows, s);
       } else {
         kb::head_sample_nvfp4(xf, H, w.unembed_nvfp4, head_rows, temps_, seed, keep_logits_ ? logits_ : nullptr,
-                              LD_V, head_partials_, sampled_, s, nullptr, d_seed_, reject, nullptr, rng_rows, T);
+                              LD_V, head_partials_, sampled_, s, nullptr, d_seed_, reject, nullptr, rng_rows, T, head_workspace_bytes_);
       }
     } else if (head_w.fp8()) {
       for (int b = 0; b < head_rows; ++b)
@@ -954,7 +958,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
           project(SEG_INPUT[seg], layout_.weight_offset(seg), layout_.segment_rows(seg));
       }
     } else {
-      const __nv_bfloat16* wp = bf16_rows(layer.wproj);
+      const __nv_bfloat16* wp = bf16_rows(layer.wproj, layer.wproj_bf16);
       if (single) {
         gemm_->run(xin_, H, wp, H, proj16_, R, false, T, R, H, s);
       } else {
@@ -1046,7 +1050,7 @@ void BatchDecoder::run_body(int n, int T, int M, bool verify, std::uint64_t seed
       } else if (batch_pico12_gemm_ && layer.wo.is_pico12) {
         kb::pico12_gemm(attn_out_, q, layer.wo.w.data, *layer.wo.matrix().pico12, 0, wo_prod, H, wo_fp32, T, H, q, s);
       } else {
-        gemm_->run(attn_out_, q, bf16_rows(layer.wo), q, wo_prod, H, wo_fp32, T, H, q, s);
+        gemm_->run(attn_out_, q, bf16_rows(layer.wo, layer.wo_bf16), q, wo_prod, H, wo_fp32, T, H, q, s);
       }
     }
     if (tp_) {

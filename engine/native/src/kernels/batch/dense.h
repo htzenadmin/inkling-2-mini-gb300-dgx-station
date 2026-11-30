@@ -74,14 +74,16 @@ void head_sample(const __nv_bfloat16* A, int lda, const void* B, int ldb, int M,
                  const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr,
                  const int* rng_rows = nullptr, int original_rows = 0);
 
-// NVFP4 unembedding head with kernels::batch::sample fused: reads NVFP4 weights (3.56x smaller than BF16) with
-// exact nvfp4::decode arithmetic, supporting any M >= 1, greedy or Gumbel-max sampling, and CUDA-graph capture via d_seed.
+// NVFP4 unembedding with fused greedy, Gumbel-max or rejection sampling, and graph capture via d_seed.
+// Eligible GB300 calls quantize activations for tcgen05 when the workspace includes the extra scratch.
 std::size_t head_partials_nvfp4(int M, int N);
+// Includes optional activation scratch. A zero workspace_bytes uses the legacy partials-only allocation.
+std::size_t head_sample_nvfp4_workspace_bytes(int M, int N);
 void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, const float* temps,
                        std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                        cudaStream_t stream, void* cand_out = nullptr, const std::uint64_t* d_seed = nullptr,
                        const RejectSpec* reject = nullptr, RejectShardPartial* reject_shard_out = nullptr,
-                       const int* rng_rows = nullptr, int original_rows = 0);
+                       const int* rng_rows = nullptr, int original_rows = 0, std::size_t workspace_bytes = 0);
 
 // Fused NVFP4 head + exact top-16 candidate selection per row (raw logits before softcap, tie-break by lowest global id).
 // Supports arbitrary M >= 1 (K = 2304). ws must hold head_topk16_nvfp4_workspace_bytes(M, w.rows) bytes.

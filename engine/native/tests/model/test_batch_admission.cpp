@@ -18,6 +18,7 @@ using namespace ingine::model;
 using namespace ingine::test;
 
 struct Result {
+  std::size_t decoder_bytes = 0;
   std::vector<int> first, proposals;
   std::vector<std::uint16_t> taps;
   std::vector<std::vector<std::byte>> caches;
@@ -36,6 +37,7 @@ Result admit(const Weights& w, const Ablation& abl, BatchDFlash2* draft, BatchDr
   std::iota(identity.begin(), identity.end(), 0);
   DeviceArray<int> indices(identity);
   Result result;
+  result.decoder_bytes = dec.device_bytes();
   result.first.resize(n);
   std::vector<std::pair<int, const int*>> pending;
   int written = 0;
@@ -157,7 +159,8 @@ Result verify_bucket(const Weights& w, const Ablation& abl, int bucket, cudaStre
 int main(int argc, char** argv) {
   if (skip_without_gpu()) return kSkip;
   const bool bucket = argc == 2 && std::string_view(argv[1]) == "--bucket";
-  if (bucket && !kernels::prefill::device_supports_tcgen05_wgemm()) return kSkip;
+  const bool dual = argc == 2 && std::string_view(argv[1]) == "--dual-dense";
+  if ((bucket || dual) && !kernels::prefill::device_supports_tcgen05_wgemm()) return kSkip;
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path dir = env && *env ? env : INGINE_MODEL_DIR;
   const char* df = std::getenv("INKLING_DFLASH2_DIR");
@@ -171,6 +174,33 @@ int main(int argc, char** argv) {
   }
   cudaStream_t stream;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  if (dual) {
+    INGINE_CHECK(setenv("INGINE_SM103_DUAL_DENSE", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_SM103_MXFP8_DENSE", "0", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_FP8_DENSE", "0", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_GATE_FUSE", "0", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_TC_MOE", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_TC_MOE_MIN_T", "1", 1) == 0);
+    INGINE_CHECK(setenv("INGINE_BATCH_FUSED_COMBINE", "0", 1) == 0);
+    const auto abl = load_ablation({});
+    auto check = [&](bool use_fp8) {
+      const auto w = load_weights(dir, use_fp8, stream, true);
+      INGINE_CHECK(w.dual_dense == use_fp8);
+      for (const auto& layer : w.layers) {
+        INGINE_CHECK(layer.wproj.fp8() == use_fp8 && layer.wo.fp8() == use_fp8);
+        INGINE_CHECK((layer.wproj_bf16.data != nullptr) == use_fp8);
+        INGINE_CHECK((layer.wo_bf16.data != nullptr) == use_fp8);
+      }
+      return admit(w, abl, nullptr, nullptr, std::vector<int>{7, 13, 20, 31, 35, 49}, 0.f, false, stream);
+    };
+    const auto exact = check(false), retained = check(true);
+    // Matching scratch budgets check that the dual-format decoder does not
+    // allocate a dequantization slab.
+    INGINE_CHECK(exact.decoder_bytes == retained.decoder_bytes);
+    INGINE_CHECK(exact.first == retained.first && exact.taps == retained.taps && exact.caches == retained.caches);
+    INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+    return 0;
+  }
   if (bucket) {
     INGINE_CHECK(setenv("INGINE_BATCH_GRAPH", "1", 1) == 0);
     INGINE_CHECK(setenv("INGINE_BATCH_GRAPH_WARMUP", "1", 1) == 0);

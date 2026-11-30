@@ -1291,13 +1291,13 @@ HeadNvfp4Activation head_nvfp4_activation(void* ws, std::size_t offset, int M) {
   return {codes, scales, reinterpret_cast<float*>(scales + head_align(std::size_t(M) * (H / 16)))};
 }
 
-bool use_tcgen05_draft_head() {
-  const char* env = std::getenv("INGINE_SM103_TCGEN05_DRAFT_HEAD");
+bool use_tcgen05_head(const char* name) {
+  const char* env = std::getenv(name);
   const std::string_view value = env ? env : "";
   if (value == "0") return false;
   if (value == "1") return true;
   if (!value.empty() && value != "auto")
-    throw std::invalid_argument("INGINE_SM103_TCGEN05_DRAFT_HEAD must be auto, 0 or 1");
+    throw std::invalid_argument(std::string(name) + " must be auto, 0 or 1");
 #ifdef INGINE_WGEMM_SM103
   return true;
 #else
@@ -1305,30 +1305,22 @@ bool use_tcgen05_draft_head() {
 #endif
 }
 
-template <int TM, bool Ultra>
-__global__ void __launch_bounds__(tc::kThreads, 2)
-    head_nvfp4_topk16_sm103_kernel(const HeadNvfp4TopkArgs p, const HeadNvfp4Activation act) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
-#if __CUDA_ARCH__ != 1030
-  static_assert(!Ultra);
-#endif
+template <int TM, bool Ultra>
+__device__ __forceinline__ void stage_tcgen05_head_logits(
+    uint8_t* head_smem, uint32_t& tmem, uint64_t (&barrier)[2], kernels::head::Nvfp4Matrix w,
+    const HeadNvfp4Activation& act, int m0, int n0, int m_rows, int n_rows) {
   constexpr int TN = NVFP4_TILED_TN, Stages = 2;
   static_assert(TN == tc::kWeightRows && H == 2304);
   using S = tc::Stage<true, Ultra, Stages>;
-  extern __shared__ __align__(1024) uint8_t head_smem[];
-  __shared__ uint32_t tmem;
-  __shared__ uint64_t barrier[Stages];
-
-  const int tid = threadIdx.x, ntile = blockIdx.y;
-  const int m0 = blockIdx.x * TM, n0 = ntile * TN;
-  const int m_rows = min(TM, p.M - m0), n_rows = min(TN, p.w.rows - n0);
+  const int tid = threadIdx.x;
   const int n = tc::token_tile(m_rows), a_id = tid < m_rows ? m0 + tid : -1;
   tc::accumulate<true, H, Ultra, Stages, true>(
-      head_smem, tmem, barrier, n, n_rows, a_id, p.w.codes + std::size_t(n0) * (H / 2),
-      act.codes, p.w.scales + std::size_t(n0) * (H / 16), act.scales);
+      head_smem, tmem, barrier, n, n_rows, a_id, w.codes + std::size_t(n0) * (H / 2),
+      act.codes, w.scales + std::size_t(n0) * (H / 16), act.scales);
   auto* tile_logits = reinterpret_cast<float (*)[TN]>(head_smem);
   auto* row_scales = reinterpret_cast<float*>(head_smem) + TM * TN;
-  if (a_id >= 0) row_scales[tid] = p.w.outer_scale * __ldg(act.factors + a_id);
+  if (a_id >= 0) row_scales[tid] = w.outer_scale * __ldg(act.factors + a_id);
   __syncthreads();
 
   const uint32_t row_address = tmem + (uint32_t(tid / 32) * 32 << 16);
@@ -1344,6 +1336,25 @@ __global__ void __launch_bounds__(tc::kThreads, 2)
     }
   }
   tc::release(tmem, S::tmem_cols(n));
+}
+#endif
+
+template <int TM, bool Ultra>
+__global__ void __launch_bounds__(tc::kThreads, 2)
+    head_nvfp4_topk16_sm103_kernel(const HeadNvfp4TopkArgs p, const HeadNvfp4Activation act) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+#if __CUDA_ARCH__ != 1030
+  static_assert(!Ultra);
+#endif
+  constexpr int TN = NVFP4_TILED_TN;
+  extern __shared__ __align__(1024) uint8_t head_smem[];
+  __shared__ uint32_t tmem;
+  __shared__ uint64_t barrier[2];
+
+  const int ntile = blockIdx.y, m0 = blockIdx.x * TM, n0 = ntile * TN;
+  const int m_rows = min(TM, p.M - m0), n_rows = min(TN, p.w.rows - n0);
+  stage_tcgen05_head_logits<TM, Ultra>(head_smem, tmem, barrier, p.w, act, m0, n0, m_rows, n_rows);
+  const auto* tile_logits = reinterpret_cast<const float (*)[TN]>(head_smem);
   write_head_topk16_tile<tc::kThreads>(p, m0, ntile, m_rows, n_rows, tile_logits);
 #endif
 }
@@ -1373,6 +1384,98 @@ void launch_tcgen05_topk16(const HeadNvfp4TopkArgs& a, const HeadNvfp4Activation
   head_nvfp4_topk16_sm103_kernel<TM, ultra>
       <<<dim3((a.M + TM - 1) / TM, a.ntiles), tc::kThreads, smem, stream>>>(a, act);
   if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("batch tcgen05 draft head: launch failed");
+}
+template <int TM, bool Ultra, bool Reject>
+__global__ void __launch_bounds__(tc::kThreads, 2)
+    head_nvfp4_tiled_sm103_kernel(const HeadKernelArgs<HeadNvfp4Args, Reject> p,
+                                  const HeadNvfp4Activation act) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+#if __CUDA_ARCH__ != 1030
+  static_assert(!Ultra);
+#endif
+  constexpr int TN = NVFP4_TILED_TN, NT = tc::kThreads;
+  extern __shared__ __align__(1024) uint8_t head_smem[];
+  __shared__ uint32_t tmem;
+  __shared__ uint64_t barrier[2];
+  const int ntile = blockIdx.y, m0 = blockIdx.x * TM, n0 = ntile * TN;
+  const int m_rows = min(TM, p.M - m0), n_rows = min(TN, p.w.rows - n0);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  stage_tcgen05_head_logits<TM, Ultra>(head_smem, tmem, barrier, p.w, act, m0, n0, m_rows, n_rows);
+  const auto* logits = reinterpret_cast<const float (*)[TN]>(head_smem);
+  auto* support = head_smem + TM * TN * sizeof(float);
+  if constexpr (Reject) load_support<TM, TN, NT>(support, m0, m_rows, p.w.v_begin + n0, p.temps, p.reject);
+  const uint64_t seed = p.d_seed ? *p.d_seed : p.seed;
+
+#pragma unroll 1
+  for (int row = warp; row < m_rows; row += NT / 32) {
+    const int grow = m0 + row;
+    const float t = p.temps[grow];
+    const bool greedy = !(t > 0.f);
+    const float inv_t = greedy ? 1.f : 1.f / t;
+    const uint64_t rkey = row_key(seed, p.rng_rows ? p.rng_rows[grow] : grow);
+    RejectPartial best{-INFINITY, 0x7fffffff, {-INFINITY, 0.f}};
+    bool active = false;
+    if constexpr (Reject) active = !greedy && p.reject.active[grow];
+#pragma unroll 1
+    for (int col = lane; col < n_rows; col += 32) {
+      const float dot = logits[row][col];
+      if (p.C) p.C[std::size_t(grow) * p.ldc + n0 + col] = dot;
+      const int token = p.w.v_begin + n0 + col;
+      float key;
+      if constexpr (Reject) {
+        if (active) {
+          const int draft = support[row * TN + col];
+          key = reject_key(dot, inv_t, rkey, token, draft,
+                           p.reject.target_scores + std::size_t(grow) * RejectSpec::kSupport, best.lse);
+          if (draft) continue;
+        } else {
+          key = pick_key(dot, greedy, inv_t, rkey, token);
+        }
+      } else {
+        key = pick_key(dot, greedy, inv_t, rkey, token);
+      }
+      if (better(key, token, best.key, best.token)) best.key = key, best.token = token;
+    }
+    __syncwarp();
+    lanes_best<32>(best.key, best.token);
+    if constexpr (Reject) {
+      if (active) lanes_merge<32>(best.lse);
+    }
+    if (lane == 0) {
+      const std::size_t part = std::size_t(grow) * p.ntiles + ntile;
+      if constexpr (Reject) store_reject_partial(part, p.partials, p.reject.partial_lse, best, active);
+      else p.partials[part] = make_int2(__float_as_int(best.key), best.token);
+    }
+  }
+#endif
+}
+
+template <int TM, bool Reject>
+void launch_tcgen05_target_head(const HeadKernelArgs<HeadNvfp4Args, Reject>& a,
+                                const HeadNvfp4Activation& act, cudaStream_t stream) {
+#ifdef INGINE_WGEMM_SM103
+  constexpr bool ultra = true;
+#else
+  constexpr bool ultra = false;
+#endif
+  using S = tc::Stage<true, ultra, 2>;
+  constexpr int logits = TM * NVFP4_TILED_TN * sizeof(float);
+  constexpr int aux = Reject ? TM * NVFP4_TILED_TN : TM * sizeof(float);
+  constexpr int smem = 2 * S::bytes(TM) > logits + aux ? 2 * S::bytes(TM) : logits + aux;
+  static_assert(smem + 1024 <= 228 * 1024 / 2);
+  const auto kernel = head_nvfp4_tiled_sm103_kernel<TM, ultra, Reject>;
+  static thread_local int configured_device = -1;
+  int device;
+  if (cudaGetDevice(&device) != cudaSuccess)
+    throw std::runtime_error("batch tcgen05 target head: device query failed");
+  if (device != configured_device) {
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+      throw std::runtime_error("batch tcgen05 target head: shared memory attribute failed");
+    configured_device = device;
+  }
+  head_nvfp4_tiled_sm103_kernel<TM, ultra, Reject>
+      <<<dim3((a.M + TM - 1) / TM, a.ntiles), tc::kThreads, smem, stream>>>(a, act);
+  if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("batch tcgen05 target head: launch failed");
 }
 #endif
 
@@ -1570,6 +1673,14 @@ std::size_t head_partials_nvfp4(int M, int N) {
   return std::size_t(M) * ((N + NVFP4_SMALL_TILE - 1) / NVFP4_SMALL_TILE);
 }
 
+std::size_t head_sample_nvfp4_workspace_bytes(int M, int N) {
+  const auto bytes = head_partials_nvfp4(M, N) * sizeof(int2);
+#ifdef INGINE_WGEMM_SM10X
+  if (M > 16) return head_align(bytes) + head_nvfp4_activation_bytes(M);
+#endif
+  return bytes;
+}
+
 void head_reject_merge_tp2(const RejectShardPartial* gathered, int v_split, const float* temps,
                            std::uint64_t seed, const std::uint64_t* d_seed, const RejectSpec& reject,
                            int M, std::int32_t* out, cudaStream_t stream) {
@@ -1614,7 +1725,8 @@ void head_sample(const __nv_bfloat16* A, int lda, const void* B, int ldb, int M,
 void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matrix w, int M, const float* temps,
                        std::uint64_t seed, float* logits, int ldc, int2* partials, std::int32_t* out,
                        cudaStream_t stream, void* cand_out, const std::uint64_t* d_seed, const RejectSpec* reject,
-                       RejectShardPartial* reject_shard_out, const int* rng_rows, int original_rows) {
+                       RejectShardPartial* reject_shard_out, const int* rng_rows, int original_rows,
+                       std::size_t workspace_bytes) {
   if (reject && rng_rows)
     throw std::invalid_argument("batch head_sample_nvfp4: reject with rng_rows is unsupported");
   if (M <= 0 || !A || !w.codes || !w.scales || w.rows <= 0 || lda % 8)
@@ -1624,6 +1736,18 @@ void head_sample_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
   const int ntiles = (w.rows + tile - 1) / tile;
   const HeadNvfp4Args a{A, w, logits, lda, ldc, M, temps, seed, partials, ntiles, d_seed, rng_rows};
   auto dispatch = [&]<bool Reject>(const HeadKernelArgs<HeadNvfp4Args, Reject>& args) {
+#ifdef INGINE_WGEMM_SM10X
+    const auto addresses = reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(w.codes) |
+                           reinterpret_cast<uintptr_t>(w.scales) | reinterpret_cast<uintptr_t>(partials);
+    if (M > 16 && lda >= H && !(addresses & 15u) && workspace_bytes >= head_sample_nvfp4_workspace_bytes(M, w.rows) &&
+        use_tcgen05_head("INGINE_SM103_TCGEN05_HEAD")) {
+      const auto act = head_nvfp4_activation(partials, head_partials_nvfp4(M, w.rows) * sizeof(int2), M);
+      prefill::quantize_nvfp4_head_rows(A, lda, M, act.codes, act.scales, act.factors, stream);
+      if (M <= 128) launch_tcgen05_target_head<64, Reject>(args, act, stream);
+      else launch_tcgen05_target_head<128, Reject>(args, act, stream);
+      return;
+    }
+#endif
     if (dispatch_rows <= NVFP4_SMALL_M) launch_nvfp4_small<Reject>(args, stream);
     else if (dispatch_rows <= 32) launch_nvfp4_tiled<Nvfp4Cfg32, Reject>(args, stream);
     else launch_nvfp4_tiled<Nvfp4Cfg64, Reject>(args, stream);
@@ -1669,7 +1793,7 @@ void head_topk16_nvfp4(const __nv_bfloat16* A, int lda, kernels::head::Nvfp4Matr
 #ifdef INGINE_WGEMM_SM10X
   const auto addresses = reinterpret_cast<uintptr_t>(w.codes) | reinterpret_cast<uintptr_t>(w.scales) |
                          reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(ws);
-  if (M > 16 && lda >= H && (addresses & 15u) == 0 && use_tcgen05_draft_head()) {
+  if (M > 16 && lda >= H && (addresses & 15u) == 0 && use_tcgen05_head("INGINE_SM103_TCGEN05_DRAFT_HEAD")) {
     const auto act = head_nvfp4_activation(ws, p_bytes + std::size_t(M) * groups * 16 * sizeof(*stage1), M);
     prefill::quantize_nvfp4_head_rows(A, lda, M, act.codes, act.scales, act.factors, stream);
     if (M <= 128) launch_tcgen05_topk16<64>(a, act, stream);
