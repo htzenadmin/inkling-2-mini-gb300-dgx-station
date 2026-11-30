@@ -1,3 +1,32 @@
+Inkling-2-Mini - GB300 DGX Station (by ZenAdmin)
+Copyright 2026 ZenAdmin and contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository is a fork of Alexintosh/Frankengine
+(https://github.com/Alexintosh/Frankengine, base commit e902fef, Apache-2.0),
+release 3011-26. It adds native support for the NVIDIA DGX Station GB300
+(sm_103a):
+- sm_103a build target, runtime guards and fail-closed checks, sized for the
+  GB300's 152 SMs and 228 KiB of shared memory per SM
+- tcgen05 (5th-generation Tensor Core) NVFP4 / MXFP8 MoE GEMM kernels (wgemm)
+- tcgen05 NVFP4 draft (DFlash2) LM head
+- tcgen05 FP8 flash attention for long full-attention prefill (sliding
+  layers optional)
+- opt-in MXFP8 (VEC32_UE8M0) cuBLASLt dense projections
+- CUDA Graph T-bucketing for the batch path and --prefill-chunk up to 16384
+- GB300 default tuning and a GPU unit test suite for the paths above
+- OpenAI API fixes: enable_thinking=false no longer duplicates the answer or
+  leaks reasoning, and stream_options.continuous_usage_stats is supported
+
+Changes in this fork are licensed under the Apache License, Version 2.0, like
+the rest of the repository. This is an unofficial community project, not an
+endorsement by or affiliation with Alexintosh, satellitedown, Thinking
+Machines, or NVIDIA.
+
+================================================================================
+Upstream NOTICE (preserved verbatim from Alexintosh/Frankengine@e902fef NOTICE):
+================================================================================
+
 Frankengine — Dual-Spark TP=2 & Blackwell C++/CUDA Inference Engine for Inkling-2-Mini
 Copyright 2026 Alexintosh and contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
