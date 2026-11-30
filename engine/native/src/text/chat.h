@@ -155,7 +155,8 @@ class StreamParser {
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;
   int num_tokens_ = 0;
-  bool saw_stop_token_ = false;  // an end-of-turn / foreign-role token was generated
+  bool no_thinking_prefill_ = false;  // primed with <|message_model|><|content_text|> (enable_thinking=false)
+  bool saw_stop_token_ = false;       // an end-of-turn / foreign-role token was generated
   bool stopped_by_string_ = false;
   std::optional<std::string> finish_reason_;
 };

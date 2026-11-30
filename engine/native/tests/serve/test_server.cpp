@@ -251,7 +251,7 @@ struct Stream {
 };
 
 // Validates a chunk stream and reassembles it.
-Stream check_chunks(Json events, bool include_usage = false) {
+Stream check_chunks(Json events, bool include_usage = false, bool continuous_usage = false) {
   CHECK(events.back() == "[DONE]");
   Json chunks = Json::array();
   for (size_t i = 0; i + 1 < events.size(); ++i) chunks.push_back(events[i]);
@@ -269,11 +269,21 @@ Stream check_chunks(Json events, bool include_usage = false) {
   CHECK((chunks[0]["choices"][0]["delta"] == Json{{"role", "assistant"}, {"content", ""}}));
   std::map<int, CallOut> calls;
   bool finished = false;
+  int prev_completion = 0;
   for (size_t i = 0; i < chunks.size(); ++i) {
     const Json& c = chunks[i];
     CHECK(c["object"] == "chat.completion.chunk" && c["created"].is_number_integer());
     CHECK(c["model"] == "inkling-test");
-    CHECK(include_usage ? (c.contains("usage") && c["usage"].is_null()) : !c.contains("usage"));
+    if (include_usage && continuous_usage) {
+      CHECK(c.contains("usage") && c["usage"].is_object());
+      check_usage(c["usage"]);
+      const int cur = c["usage"]["completion_tokens"].get<int>();
+      CHECK(c["usage"]["prompt_tokens"] == out.usage["prompt_tokens"]);
+      CHECK(cur >= prev_completion && cur <= out.usage["completion_tokens"].get<int>());
+      prev_completion = cur;
+    } else {
+      CHECK(include_usage ? (c.contains("usage") && c["usage"].is_null()) : !c.contains("usage"));
+    }
     CHECK(c["choices"].size() == 1);
     const Json& ch = c["choices"][0];
     CHECK(ch["index"] == 0 && ch["logprobs"].is_null());
@@ -381,6 +391,35 @@ void test_streaming_matches_non_streaming(bool include_usage) {
   if (include_usage) CHECK(st.usage == ref.body["usage"]);
 }
 
+void test_continuous_usage_stats() {
+  auto s = serve(THINK_TEXT, 0.003);  // paced so multiple delta chunks emit with intermediate counts
+  Chat ref = chat(s->port(), Json::object());
+  Chat r = chat(s->port(), {{"stream", true},
+                            {"stream_options", {{"include_usage", true}, {"continuous_usage_stats", true}}}});
+  CHECK(r.status == 200 && header(r.headers, "Content-Type").starts_with("text/event-stream"));
+  Stream st = check_chunks(r.body, true, true);
+  const Json& m = ref.body["choices"][0]["message"];
+  CHECK(Json(st.reasoning) == m["reasoning_content"] && Json(st.content) == m["content"] && st.finish == "stop");
+  CHECK(st.usage == ref.body["usage"]);
+  // Verify intermediate delta chunks (excluding initial role chunk, finish chunk, usage-only chunk, [DONE])
+  // actually report growing positive completion_tokens.
+  int positive_deltas = 0;
+  int last_seen = 0;
+  bool grew = false;
+  for (size_t i = 1; i + 3 < r.body.size(); ++i) {
+    const int ct = r.body[i]["usage"]["completion_tokens"].get<int>();
+    if (ct > 0) ++positive_deltas;
+    if (last_seen > 0 && ct > last_seen) grew = true;
+    last_seen = ct;
+  }
+  CHECK(positive_deltas >= 2 && grew);
+
+  // Without include_usage, continuous_usage_stats alone must not emit usage fields.
+  Chat no_inc = chat(s->port(), {{"stream", true}, {"stream_options", {{"continuous_usage_stats", true}}}});
+  CHECK(no_inc.status == 200);
+  check_chunks(no_inc.body, false, false);
+}
+
 void test_tool_call_streaming() {
   auto s = serve(TOOL_TEXT, 0.003);  // paced so deltas are not coalesced into one chunk
   Chat r = chat(s->port(), {{"tools", TOOLS}});
@@ -439,9 +478,26 @@ void test_thinking_controls() {
     CHECK(r.status == 200);
     const Json& m = r.body["choices"][0]["message"];
     CHECK(m["content"] == "Plain answer." && m["reasoning_content"].is_null());
-    const auto want = render(MSGS, 0.3, false);
+    const auto want = render(MSGS, "none", false);
     CHECK(s->gen->calls().back().prompt_ids == want.ids);
     CHECK(r.body["usage"]["prompt_tokens"] == want.ids.size());
+  }
+  {
+    Chat bad = chat(s->port(), {{"enable_thinking", false}, {"reasoning_effort", "off"}});
+    CHECK(bad.status == 400 && bad.body["error"]["param"] == "reasoning_effort");
+  }
+  {
+    auto dup = serve(
+        "391<|end_message|><|message_model|><|content_thinking|>17*23=391<|end_message|>"
+        "<|message_model|><|content_text|>391<|end_message|><|content_model_end_sampling|>");
+    Chat r = chat(dup->port(), {{"enable_thinking", false}});
+    CHECK(r.status == 200 && r.body["choices"][0]["finish_reason"] == "stop");
+    CHECK(r.body["choices"][0]["message"]["content"] == "391" &&
+          r.body["choices"][0]["message"]["reasoning_content"].is_null());
+    Chat sr = chat(dup->port(), {{"enable_thinking", false}, {"stream", true}});
+    CHECK(sr.status == 200);
+    Stream st = check_chunks(sr.body, false);
+    CHECK(st.content == "391" && st.reasoning.empty() && st.finish == "stop");
   }
   chat(s->port(), {{"reasoning_effort", "max"}});
   CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "max").ids);
@@ -897,6 +953,7 @@ int main() {
       {"non_streaming", test_non_streaming},
       {"streaming_matches_non_streaming[False]", [] { test_streaming_matches_non_streaming(false); }},
       {"streaming_matches_non_streaming[True]", [] { test_streaming_matches_non_streaming(true); }},
+      {"continuous_usage_stats", test_continuous_usage_stats},
       {"tool_call_streaming", test_tool_call_streaming},
       {"tool_round_trip_prompt", test_tool_round_trip_prompt},
       {"thinking_controls", test_thinking_controls},

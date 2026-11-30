@@ -463,6 +463,8 @@ StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, std::vecto
   StreamParser p(data_, std::move(stop), std::move(id_factory));
   for (const int32_t t : prefill_ids) p.feed(t);
   p.num_tokens_ = 0;  // count generated tokens only
+  p.no_thinking_prefill_ =
+      prefill_ids.size() == 2 && prefill_ids[0] == data_->message_model && prefill_ids[1] == data_->content_text;
   return p;
 }
 
@@ -511,6 +513,17 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     return out;
   }
   if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+    if (no_thinking_prefill_ && kind->second != 3) {
+      // Thinking was disabled via the assistant <|content_text|> prefill. Stop cleanly when the model
+      // opens a <|content_thinking|> block anyway, or a second visible answer block after a completed
+      // one with no tool call in between, rather than leaking reasoning or concatenating duplicate
+      // answers ("391" + "391" -> "391391"). Text followed by a tool call is unaffected.
+      if (state_ == State::Body) end_body(out);  // flush the open block so content_ is complete
+      if (kind->second == 1 || (tool_calls_.empty() && !content_.empty())) {
+        saw_stop_token_ = true;
+        return out;
+      }
+    }
     if (state_ == State::Body) {
       end_body(out);  // missing <|end_message|>: keep the header, start a new body
     } else if (state_ == State::Header) {

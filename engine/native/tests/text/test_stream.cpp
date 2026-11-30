@@ -85,5 +85,90 @@ int main() {
                  np.finish_reason == r.finish_reason,
              note + ": parse() agrees with the stream");
   }
+
+  // P2 regression: when primed with no_thinking_prefill(), a subsequent <|content_thinking|> block
+  // must stop the stream immediately so neither leaked reasoning nor a duplicate answer is emitted.
+  {
+    const auto prefill = fmt.no_thinking_prefill();
+    const auto dup_tokens = fmt.tokenizer().encode(
+        "391<|end_message|><|message_model|><|content_thinking|>The user asks for 17*23.<|end_message|>"
+        "<|message_model|><|content_text|>391<|end_message|><|content_model_end_sampling|>",
+        true);
+    const auto thinking_id = fmt.tokenizer().token_id(CONTENT_THINKING);
+    c.expect(thinking_id.has_value(), "no-thinking stop: tokenizer has <|content_thinking|>");
+    StreamParser sp = fmt.parser(prefill);
+    bool stopped_on_thinking = false;
+    for (const int32_t tok : dup_tokens) {
+      sp.feed(tok);
+      if (thinking_id && tok == *thinking_id) {
+        stopped_on_thinking = sp.finished();
+        break;
+      }
+    }
+    c.expect(stopped_on_thinking, "no-thinking stop: finished() becomes true on <|content_thinking|>");
+    sp.finish();
+    const Completion sr = sp.result();
+    c.expect(sr.content == "391" && sr.reasoning_content.empty() && sr.tool_calls.empty() &&
+                 sr.finish_reason == "stop",
+             "no-thinking stop: stream stops cleanly with content '391'");
+    const Completion nr = fmt.parse(dup_tokens, prefill);
+    c.expect(nr.content == "391" && nr.reasoning_content.empty() && nr.tool_calls.empty() &&
+                 nr.finish_reason == "stop",
+             "no-thinking stop: parse() stops cleanly with content '391'");
+
+    // Text followed by a tool call under no_thinking_prefill() must still emit the tool call.
+    const auto tool_tokens = fmt.tokenizer().encode(
+        "Checking<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>"
+        "{\"name\":\"get_weather\",\"args\":{\"city\":\"Denver\"}}<|end_message|><|content_model_end_sampling|>",
+        true);
+    int call_counter = 0;
+    const Completion tr =
+        fmt.parse(tool_tokens, prefill, {}, [&call_counter] { return "call_" + std::to_string(call_counter++); });
+    c.expect(tr.content == "Checking" && tr.reasoning_content.empty() && tr.finish_reason == "tool_calls" &&
+                 tr.tool_calls.size() == 1 && tr.tool_calls[0].name == "get_weather" &&
+                 tr.tool_calls[0].arguments == "{\"city\":\"Denver\"}",
+             "no-thinking text-then-tool: emits text and tool call");
+
+    // A second visible answer block after a completed one (no thinking block, no tool call in between) must
+    // not be concatenated onto the first ("391" + "391" -> "391391").
+    const auto twice_tokens = fmt.tokenizer().encode(
+        "391<|end_message|><|message_model|><|content_text|>391<|end_message|><|content_model_end_sampling|>", true);
+    StreamParser tp = fmt.parser(prefill);
+    std::string streamed;
+    for (const int32_t tok : twice_tokens) {
+      if (tp.finished()) break;
+      for (const Delta& d : tp.feed(tok))
+        streamed += d.content;
+    }
+    for (const Delta& d : tp.finish())
+      streamed += d.content;
+    const Completion tw = tp.result();
+    c.expect(streamed == "391" && tw.content == "391" && tw.reasoning_content.empty() && tw.finish_reason == "stop",
+             "no-thinking second answer block: stream stops cleanly with content '391', got " + test::show(tw.content));
+    const Completion tn = fmt.parse(twice_tokens, prefill);
+    c.expect(tn.content == "391" && tn.finish_reason == "stop",
+             "no-thinking second answer block: parse() stops cleanly with content '391', got " + test::show(tn.content));
+
+    // Text, then a tool call, then more text stays allowed (only text -> text without a tool call is cut).
+    const auto ttt_tokens = fmt.tokenizer().encode(
+        "Checking<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>"
+        "{\"name\":\"get_weather\",\"args\":{\"city\":\"Denver\"}}<|end_message|>"
+        "<|message_model|><|content_text|>Done<|end_message|><|content_model_end_sampling|>",
+        true);
+    call_counter = 0;
+    const Completion ttt =
+        fmt.parse(ttt_tokens, prefill, {}, [&call_counter] { return "call_" + std::to_string(call_counter++); });
+    c.expect(ttt.content == "CheckingDone" && ttt.tool_calls.size() == 1 && ttt.finish_reason == "tool_calls",
+             "no-thinking text-tool-text: unchanged behaviour, got " + test::show(ttt.content));
+
+    // Without the no-thinking prefill (thinking enabled) the parser keeps its existing behaviour.
+    const auto plain_tokens = fmt.tokenizer().encode(
+        "<|message_model|><|content_text|>391<|end_message|><|message_model|><|content_text|>391<|end_message|>"
+        "<|content_model_end_sampling|>",
+        true);
+    const Completion plain = fmt.parse(plain_tokens, {});
+    c.expect(plain.content == "391391",
+             "thinking enabled: parser behaviour unchanged for repeated text blocks, got " + test::show(plain.content));
+  }
   return c.finish("text_stream");
 }

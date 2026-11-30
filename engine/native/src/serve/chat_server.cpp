@@ -126,7 +126,9 @@ Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std
                                        {"delta", std::move(delta)},
                                        {"logprobs", nullptr},
                                        {"finish_reason", finish ? Json(*finish) : Json()}}})}};
-  if (x.req.include_usage) c["usage"] = nullptr;
+  if (x.req.include_usage) {
+    c["usage"] = x.req.continuous_usage_stats ? usage(x) : Json(nullptr);
+  }
   return c;
 }
 

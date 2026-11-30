@@ -221,6 +221,14 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   }
   if (!enable_thinking.is_boolean()) throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
 
+  // Validate reasoning_effort first so invalid values (e.g. "off") are still rejected, then force
+  // "none" when enable_thinking=false to avoid a contradictory "Thinking effort level: 0.9" system
+  // prompt paired with an assistant <|content_text|> prefill.
+  if (!enable_thinking.get<bool>()) {
+    (void)text::normalize_effort(effort);
+    effort = Json("none");
+  }
+
   text::ChatOptions options;
   options.reasoning_effort = std::move(effort);
   options.enable_thinking = enable_thinking.get<bool>();
@@ -276,6 +284,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   if (auto it = body.find("stream_options"); it != body.end() && truthy(*it)) {
     if (!it->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
     if (auto u = it->find("include_usage"); u != it->end()) req.include_usage = truthy(*u);
+    if (auto cu = it->find("continuous_usage_stats"); cu != it->end()) req.continuous_usage_stats = truthy(*cu);
   }
   req.max_new_tokens = int(std::min(max_tokens.value_or(room), room));
   req.prompt_ids = std::move(prompt.ids);
